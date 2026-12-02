@@ -362,6 +362,42 @@ each one say where its buzz is (its own call, or a `Button`). The ones to
 forget are the small ones: the close of a help screen, a backdrop tap, the
 tabs, a row in a list, a retry.
 
+## Motion
+
+`bankroll.motion.start(listener)` reads the phone's accelerometer and
+gyroscope, and gives the same numbers on iPhone and Android. Use it only for
+a game that the player steers by moving the phone. The full page is
+https://docs.joinbankroll.com/build/motion.
+
+```ts
+const status = await bankroll.motion.start((reading) => {
+  tilt = reading.accelerationIncludingGravity?.x ?? 0;
+});
+if (status !== 'granted') showTouchControls();
+```
+
+- Every game that uses motion also has touch controls. `start()` answers
+  `granted`, `denied` or `unavailable`, and never rejects; the last two
+  switch the game to touch. A computer has no motion sensor, so Bankroll
+  Desktop, a laptop browser and `npm run check` always answer `unavailable`.
+  Build and check the game with touch controls, then test motion on a phone:
+  `npm run phone`, or the test version in the Bankroll app.
+- Call `start()` from the tap that starts play, in client code, with
+  `bankroll` from `@/lib/client/bankroll` like every other call. An iPhone
+  asks the player first, each time the Bankroll app starts. In a paid game,
+  ask before the entry is charged: a player who refuses must not have paid
+  for a game that they cannot steer.
+- Steer with `reading.accelerationIncludingGravity`, in m/s². Flat on a
+  table with the screen up, `z` is about +9.81. Upright, `y` is about +9.81.
+  A tilt to the right lowers `x`, and a tilt to the left raises it.
+  `rotationRate` is in degrees a second. Never listen to `devicemotion`
+  yourself: the two kinds of phone give opposite signs there.
+- Call `bankroll.motion.stop()` when the round ends and when the play screen
+  unmounts. The Bankroll app keeps the screen on while readings run.
+- A reading is input from the player's phone, like a tap. In a P2P game it
+  becomes an action (`game.act`), and the server judges the action, never
+  the readings.
+
 ## Storage
 
 `src/lib/store.ts` selects the SDK backend: `@joinbankroll/sdk/store/fs` when
