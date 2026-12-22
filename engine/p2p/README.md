@@ -86,7 +86,9 @@ choose payout recipients or invent a price.
 
 Defaults are a $1 entry, 10% creator fee on a win, a 24-hour queue cutoff,
 and five minutes after pairing for an unstarted player to start. A $2 pot
-pays $1.80 to the winner; the creator receives or retains $0.20. Ties and
+pays $1.80 to the winner; the creator receives or retains $0.20. The creator
+fee can be from 0 to 20% (`creatorFeeBps: 2_000`): the engine refuses to start
+with an offer above that, so the build fails. Ties and
 double no-shows return both stakes without a fee. This version uses HSUSD, with amounts representable
 as whole cents. Offers can override the policy values in [types.ts](./types.ts).
 

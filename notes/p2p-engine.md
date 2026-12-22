@@ -51,7 +51,7 @@ These defaults preserve the original mode's player flow:
 | Rule | Behavior |
 | --- | --- |
 | Entry price | $1 by default; the app can publish other approved offers |
-| Creator fee | 10% of the combined pot on a win; configurable, with whole-cent validation before payment |
+| Creator fee | 10% of the combined pot on a win; configurable from 0 to 20%, with whole-cent validation before payment. An offer above 20% stops the engine when it starts |
 | Admission | A verified payment enters the queue automatically; the browser does not call `sync` |
 | Starting | The client automatically starts after verified payment and accepted admission; an opponent is not required. The server fixes the game clock once. |
 | Commitment | `play()` records intent to play if payment succeeds. A valid paid entry is committed even while confirmation or automatic start is pending. |

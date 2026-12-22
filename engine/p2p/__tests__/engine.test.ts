@@ -10,6 +10,7 @@ import {
 } from '../examples/words';
 import { createLifecycle as createP2PEngine, JOIN_PATH_MAX_BYTES } from '../lifecycle';
 import type { Actor, EngineOptions, RoundSnapshot } from '../types';
+import { MAX_CREATOR_FEE_BPS } from '../util';
 import { createHarness } from './harness';
 
 const alice = { wallet: 'alice' };
@@ -425,6 +426,40 @@ describe('paid asynchronous duel engine', () => {
       entryCents: 500,
       payment: { amountCents: 500 },
     });
+  });
+
+  it.each([
+    { creatorFeeBps: 0, winnerCents: 1_000 },
+    { creatorFeeBps: MAX_CREATOR_FEE_BPS, winnerCents: 800 },
+  ])(
+    'pays the winner $winnerCents cents of a 1,000 cent pot at a creator fee of $creatorFeeBps',
+    async ({ creatorFeeBps, winnerCents }) => {
+      const { harness, paid, start, word, finish } = setup({
+        offers: { default: { entryCents: 500, creatorFeeBps } },
+      });
+      const a = await paid(alice);
+      const b = await paid(bob);
+      await finish(alice, await word(alice, await start(alice, a)));
+      await finish(bob, await start(bob, b));
+      await harness.flush();
+      expect(harness.transfers.map((transfer) => transfer.recipients)).toEqual([
+        [
+          { to: alice.wallet, amountCents: winnerCents },
+          { to: bob.wallet, amountCents: 0 },
+        ],
+      ]);
+    },
+  );
+
+  it('does not start with a creator fee over 20%, and says so', () => {
+    for (const creatorFeeBps of [MAX_CREATOR_FEE_BPS + 1, 5_000, 10_000, -1, 0.5, Number.NaN]) {
+      expect(() => setup({ offers: { default: {}, greedy: { creatorFeeBps } } })).toThrow(
+        expect.objectContaining({
+          code: 'invalid_offer',
+          message: expect.stringContaining(`"greedy" has creatorFeeBps ${creatorFeeBps}`),
+        }),
+      );
+    }
   });
 
   it('rejects unavailable versions and invalid offers before admitting new payment', async () => {

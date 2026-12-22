@@ -29,7 +29,17 @@ import {
   type OperatorInspection,
   type RoundSnapshot as RoundView,
 } from './types';
-import { canonical, copy, equal, hash, identifier, termsFor, validateGame } from './util';
+import {
+  canonical,
+  copy,
+  creatorFeeAllowed,
+  equal,
+  hash,
+  identifier,
+  MAX_CREATOR_FEE_BPS,
+  termsFor,
+  validateGame,
+} from './util';
 
 /** The stand-in opponent's no-show window under the mock: one minute, the mock's timer granularity. */
 export const MOCK_START_WINDOW_MS = 60_000;
@@ -80,6 +90,15 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
     watchSeconds: (id) => (options.treasury.signer(id).signTransaction ? 900 : 86_400),
   });
   const offers = options.offers ?? { default: {} };
+  // A creator fee over the limit stops the engine here, so the app's build
+  // fails and no player pays into such an offer.
+  for (const [offerId, { creatorFeeBps }] of Object.entries(offers)) {
+    if (creatorFeeBps !== undefined && !creatorFeeAllowed(creatorFeeBps))
+      throw new EngineError(
+        'invalid_offer',
+        `The offer "${offerId}" has creatorFeeBps ${creatorFeeBps}. It must be a whole number from 0 to ${MAX_CREATOR_FEE_BPS} (20% of the pot).`,
+      );
+  }
   // The matchmaking service refuses a ticket whose join path is not text
   // within its limit, and an entry is paid before its ticket is made. So a
   // path that the service cannot take, or one for no offer, stops the engine

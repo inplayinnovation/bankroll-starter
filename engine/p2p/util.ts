@@ -12,6 +12,8 @@ export const DEFAULT_POLICY: Readonly<Policy> = {
   startWindowMs: 5 * 60_000,
   queueWindowMs: 24 * 60 * 60_000,
 };
+/** The most the creator may keep of a pot: 20%. At more, a win pays too little to play for. */
+export const MAX_CREATOR_FEE_BPS = 2_000;
 export const MAX_WINDOW_MS = 30 * 24 * 60 * 60_000;
 export const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 
@@ -49,6 +51,9 @@ export function identifier(value: string, max = 200): string {
 export function windowMs(value: number): boolean {
   return Number.isSafeInteger(value) && value > 0 && value <= MAX_WINDOW_MS;
 }
+export function creatorFeeAllowed(bps: number): boolean {
+  return Number.isSafeInteger(bps) && bps >= 0 && bps <= MAX_CREATOR_FEE_BPS;
+}
 export function validateGame<C, S, A, R, V>(game: GameDefinition<C, S, A, R, V>) {
   if (
     !/^[a-zA-Z0-9_-]{1,64}$/.test(game.id) ||
@@ -81,9 +86,7 @@ export function termsFor(
     !Number.isSafeInteger(policy.entryCents) ||
     !Number.isSafeInteger(policy.entryCents * 2) ||
     policy.entryCents <= 0 ||
-    !Number.isSafeInteger(policy.creatorFeeBps) ||
-    policy.creatorFeeBps < 0 ||
-    policy.creatorFeeBps >= 10_000 ||
+    !creatorFeeAllowed(policy.creatorFeeBps) ||
     !Number.isSafeInteger(fee) ||
     !Number.isSafeInteger(prize) ||
     prize <= 0 ||

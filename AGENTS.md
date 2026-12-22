@@ -264,6 +264,8 @@ The client owns Pay → Starting → gameplay through `play()`, including paymen
 confirmation and automatic start. Bind `createP2PHandler` on the server and
 render the client's snapshot; payment and start are not separate app actions.
 Paid entries are committed: no voluntary entry cancellation is exposed.
+The creator's cut is at most 20% of the pot. The engine refuses more, and the
+same limit holds for a paid game with its own payout code.
 Its timers represent queue, no-show and game deadlines. Failed webhooks use
 redelivery, never recovery timers.
 
