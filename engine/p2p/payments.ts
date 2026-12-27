@@ -3,9 +3,19 @@ import { isDeepStrictEqual } from 'node:util';
 
 import type { PayRecipient } from '@joinbankroll/sdk/server';
 
-import { PayoutReceiptMismatch, type BankrollPrimitives } from './bankroll';
+import { PayoutReceiptMismatch, PayoutRefused, type BankrollPrimitives } from './bankroll';
 import type { Attempt, Payout } from './model';
 import type { createPersistence } from './storage';
+
+/**
+ * The wallet service's limit is per wallet and counts in ten-minute windows.
+ * The wait doubles with every refusal, and is spread so that the payouts of a
+ * busy game do not all come back in the same second.
+ */
+const RETRY_FIRST_SECONDS = 600;
+const RETRY_MAX_SECONDS = 3_600;
+const RETRY_SPREAD_SECONDS = 120;
+const RETRY_INSTALL_ATTEMPTS = 20;
 
 export interface PaymentSpec {
   id: string;
@@ -47,12 +57,13 @@ export function createPayments({
     path: string,
     document: PaymentDocument,
     spec: PaymentSpec,
+    expiresInSeconds?: number,
   ): Promise<Attempt> {
     const id = randomUUID();
     const reference = await primitives.reference({
       origin: document.origin,
       meta: { engine: namespace, kind: 'payout', path, token: id, baseRevision: document.revision },
-      expiresInSeconds: watchSeconds(id),
+      expiresInSeconds: expiresInSeconds ?? watchSeconds(id),
     });
     const built = await primitives.prepare({
       id,
@@ -114,6 +125,7 @@ export function createPayments({
       !payout ||
       payout.status === 'paid' ||
       payout.status === 'needs_attention' ||
+      payout.attempt.held ||
       payout.attempt.claim !== null
     )
       return;
@@ -139,7 +151,16 @@ export function createPayments({
 
     // Errors deliberately propagate. The persisted claim prevents duplicate
     // hosted sends; the watched attempt remains available to reference handling.
-    const signature = await primitives.send(installed.attempt, installed.payee);
+    // A refusal is the one exception: nothing was sent, so the payout waits.
+    let signature: string;
+    try {
+      signature = await primitives.send(installed.attempt, installed.payee);
+    } catch (error) {
+      if (!(error instanceof PayoutRefused)) throw error;
+      console.error(`[p2p] payout ${installed.id} was refused and will be retried`, error.cause);
+      await hold(path, attemptId, claim);
+      return;
+    }
     await store.change<PaymentDocument>(path, (current) => {
       const payment = current.payout;
       if (
@@ -160,6 +181,53 @@ export function createPayments({
         },
       };
     });
+  }
+
+  /**
+   * After a refusal: put a held attempt in place of the refused one. Its
+   * reference is the retry clock, so a retry needs no timer or scan of its own.
+   * The next send must be a new attempt, because the wallet service answers a
+   * repeated idempotency key with the refusal it already gave.
+   */
+  async function hold(path: string, attemptId: string, claim: string): Promise<void> {
+    // The claim goes first. If this call stops here, the next send repeats the
+    // same attempt under the same idempotency key, which cannot pay twice.
+    await store.change<PaymentDocument>(path, (current) => {
+      const payment = current.payout;
+      if (!payment || payment.attempt.id !== attemptId || payment.attempt.claim !== claim)
+        return current;
+      return { ...current, payout: { ...payment, attempt: { ...payment.attempt, claim: null } } };
+    });
+    for (let count = 0; count < RETRY_INSTALL_ATTEMPTS; count++) {
+      const document = (await store.required<PaymentDocument>(path)).value;
+      const payout = document.payout;
+      if (
+        !payout ||
+        payout.status !== 'pending' ||
+        payout.attempt.id !== attemptId ||
+        payout.attempt.claim !== null
+      )
+        return;
+      const refusals = payout.retired.filter((attempt) => attempt.held).length;
+      const wait = Math.min(RETRY_MAX_SECONDS, RETRY_FIRST_SECONDS * 2 ** refusals);
+      const spread = Math.floor(Math.random() * RETRY_SPREAD_SECONDS);
+      const attempt = await prepare(path, document, payout, wait + spread);
+      if (Date.parse(attempt.expiresAt) <= now()) continue;
+      const written = await store.conditional<PaymentDocument>(
+        path,
+        document.revision,
+        (current) => ({
+          ...current,
+          payout: {
+            ...payout,
+            attempt: { ...attempt, held: true },
+            retired: [...payout.retired, payout.attempt],
+          },
+        }),
+      );
+      if (written) return;
+    }
+    throw new Error('Payout retry contended');
   }
 
   async function paid(path: string, attemptId: string, signature: string): Promise<void> {
@@ -277,7 +345,8 @@ export function createPayments({
     const payout = document.payout;
     if (!payout || payout.status === 'paid') return;
     if (payout.attempt.claim === null) {
-      if (Date.parse(payout.attempt.expiresAt) <= now()) await replace(path, document);
+      if (payout.attempt.held || Date.parse(payout.attempt.expiresAt) <= now())
+        await replace(path, document);
       else await send(path);
     } else {
       await inspect(path, document);

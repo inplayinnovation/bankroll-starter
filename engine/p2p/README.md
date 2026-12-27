@@ -336,6 +336,12 @@ webhook redelivery; no periodic recovery job or recovery timer is required.
 Early completion retains its existing legitimate deadline event until its
 consequences are handled. Reference events own outgoing payment follow-up.
 
+A payout that Bankroll's wallet service refuses with HTTP 429 was not sent. The
+engine holds it and sends it again as a new attempt after about ten minutes,
+then twenty, then every hour. The payout stays `pending`, and
+`duel.reconcile` sends it at once. Every other failed send keeps its claim,
+because money may have moved.
+
 The engine validates payout receipts. Fixed signed transactions may be safely
 replayed with their original identity. An ambiguous hosted submission may
 remain `needs_attention`; expiry of its observer does not authorize a second

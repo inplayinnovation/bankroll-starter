@@ -20,6 +20,11 @@ export interface Terms extends TreasuryTerms, Policy {
 export interface Attempt extends PreparedPayout {
   expiresAt: string;
   claim: string | null;
+  /**
+   * Set after the wallet service refused the attempt before this one. A held
+   * attempt is never sent: when its reference expires, a fresh one is.
+   */
+  held?: true;
 }
 export interface Payout {
   id: string;

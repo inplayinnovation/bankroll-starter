@@ -2,7 +2,7 @@ import { PayError } from '@joinbankroll/sdk/server';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { Payout } from '../model';
-import { PayoutReceiptMismatch } from '../bankroll';
+import { PayoutReceiptMismatch, PayoutRefused } from '../bankroll';
 import { createPayments, type PaymentDocument, type PaymentSpec } from '../payments';
 import { createPersistence } from '../storage';
 import { createHarness } from './harness';
@@ -232,6 +232,122 @@ describe('durable submission claims', () => {
     await test.payments.reconcile(path);
     expect((await test.payout()).status).toBe('paid');
     expect(test.harness.transfers).toHaveLength(1);
+  });
+});
+
+describe('a payout the wallet service refuses', () => {
+  const refuse = (test: Awaited<ReturnType<typeof fixture>>) =>
+    test.harness.failNext('send.before', new PayoutRefused(new Error('HTTP 429')));
+
+  async function refused() {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const test = await fixture('hosted');
+    await test.install();
+    const first = (await test.payout()).attempt;
+    refuse(test);
+    await test.payments.send(path);
+    return { ...test, first };
+  }
+
+  it('waits as a held attempt instead of keeping a claim nobody clears', async () => {
+    const test = await refused();
+    const payout = await test.payout();
+    expect(payout).toMatchObject({
+      status: 'pending',
+      issue: null,
+      attempt: { claim: null, held: true },
+      retired: [{ id: test.first.id, claim: null }],
+    });
+    expect(payout.attempt.id).not.toBe(test.first.id);
+    const wait = (Date.parse(payout.attempt.expiresAt) - test.harness.now()) / 1_000;
+    expect(wait).toBeGreaterThanOrEqual(600);
+    expect(wait).toBeLessThan(720);
+  });
+
+  it('does not send again while it waits, however often a player asks', async () => {
+    const test = await refused();
+    const before = await test.read();
+    for (let count = 0; count < 5; count++) await test.payments.send(path);
+    expect(await test.read()).toEqual(before);
+    expect(test.harness.sends).toHaveLength(1);
+    expect(test.harness.references.size).toBe(2);
+  });
+
+  it('pays once, under a new attempt, when the wait ends', async () => {
+    const test = await refused();
+    const held = (await test.payout()).attempt;
+    test.harness.expireAttempt(held.id);
+    await test.payments.expire(path, held.reference);
+    await test.payments.expire(path, held.reference);
+    const payout = await test.payout();
+    expect(payout.status).toBe('sent');
+    expect(payout.attempt.held).toBeUndefined();
+    expect(test.harness.sends.map((send) => send.id)).toEqual([test.first.id, payout.attempt.id]);
+    expect(test.harness.transfers).toHaveLength(1);
+    await test.payments.confirm(
+      path,
+      payout.attempt.reference,
+      test.harness.transfers[0].signature,
+    );
+    expect((await test.payout()).status).toBe('paid');
+  });
+
+  it('waits twice as long after each refusal, up to an hour', async () => {
+    const test = await refused();
+    const waits: number[] = [];
+    for (let count = 0; count < 4; count++) {
+      const held = (await test.payout()).attempt;
+      test.harness.expireAttempt(held.id);
+      refuse(test);
+      await test.payments.expire(path, held.reference);
+      const next = (await test.payout()).attempt;
+      expect(next.held).toBe(true);
+      waits.push((Date.parse(next.expiresAt) - test.harness.now()) / 1_000);
+    }
+    [1_200, 2_400, 3_600, 3_600].forEach((least, index) => {
+      expect(waits[index]).toBeGreaterThanOrEqual(least);
+      expect(waits[index]).toBeLessThan(least + 120);
+    });
+    expect(test.harness.transfers).toHaveLength(0);
+  });
+
+  it('pays at once when an operator reconciles during the wait', async () => {
+    const test = await refused();
+    await test.payments.reconcile(path);
+    expect(await test.payout()).toMatchObject({ status: 'sent' });
+    expect(test.harness.transfers).toHaveLength(1);
+  });
+
+  it('can still be sent when the wait could not be registered', async () => {
+    const test = await refused();
+    const held = (await test.payout()).attempt;
+    test.harness.expireAttempt(held.id);
+    refuse(test);
+    test.harness.on('send.before', () => {});
+    let calls = 0;
+    const reference = test.harness.primitives.reference;
+    vi.spyOn(test.harness.primitives, 'reference').mockImplementation(async (input) => {
+      if (++calls === 2) throw new Error('api unavailable');
+      return reference(input);
+    });
+    await expect(test.payments.expire(path, held.reference)).rejects.toThrow('api unavailable');
+    expect(await test.payout()).toMatchObject({ status: 'pending', attempt: { claim: null } });
+    await test.payments.send(path);
+    expect((await test.payout()).status).toBe('sent');
+    expect(test.harness.transfers).toHaveLength(1);
+  });
+
+  it('keeps an unrelated change made while the wait was being registered', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const test = await fixture('hosted');
+    await test.install();
+    refuse(test);
+    test.harness.on('prepare.after', async () => {
+      await test.store.change<Owner>(path, (current) => ({ ...current, other: 7 }));
+    });
+    await test.payments.send(path);
+    expect(await test.read()).toMatchObject({ other: 7, payout: { attempt: { held: true } } });
+    expect((await test.payout()).retired).toHaveLength(1);
   });
 });
 

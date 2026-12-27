@@ -15,6 +15,7 @@ import {
   confirmPayout,
   createManagedReference,
   createTimer,
+  DelegatedPrivySignerError,
   findPayoutByReference,
   PayError,
   sendPayout,
@@ -22,7 +23,12 @@ import {
 } from '@joinbankroll/sdk/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createBankrollPrimitives, PayoutReceiptMismatch, type PreparedPayout } from '../bankroll';
+import {
+  createBankrollPrimitives,
+  PayoutReceiptMismatch,
+  PayoutRefused,
+  type PreparedPayout,
+} from '../bankroll';
 
 vi.mock('@joinbankroll/sdk/server', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@joinbankroll/sdk/server')>()),
@@ -415,6 +421,23 @@ describe('transient errors preserve webhook retry', () => {
     vi.mocked(findPayoutByReference).mockRejectedValue(error);
     await expect(adapter(hostedSigner()).api.reconcile(hosted)).rejects.toBe(error);
     await expect(adapter(hostedSigner()).api.verify(hosted, 'candidate')).rejects.toBe(error);
+  });
+
+  it('reports a rate limit on a hosted send as a refusal, and nothing else', async () => {
+    const answer = (code: 'send_failed' | 'rpc_error', status: number) =>
+      new PayError(code, `HTTP ${status}`, {
+        cause: new DelegatedPrivySignerError('relay_error', status, {}),
+      });
+    const limited = answer('send_failed', 429);
+    vi.mocked(sendPayout).mockRejectedValue(limited);
+    const refusal = adapter(hostedSigner()).api.send(hosted, payee);
+    await expect(refusal).rejects.toBeInstanceOf(PayoutRefused);
+    await expect(refusal).rejects.toMatchObject({ cause: limited });
+    await expect(adapter().api.send(signed, payee)).rejects.toBe(limited);
+    for (const error of [answer('send_failed', 400), answer('rpc_error', 503)]) {
+      vi.mocked(sendPayout).mockRejectedValue(error);
+      await expect(adapter(hostedSigner()).api.send(hosted, payee)).rejects.toBe(error);
+    }
   });
 
   it('preserves a send error and its transaction evidence for the engine', async () => {

@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { ConfirmedCharge } from '@joinbankroll/sdk/server';
 
+import { PayoutRefused } from '../bankroll';
 import { createLifecycle as createP2PEngine } from '../lifecycle';
 import {
   wordsGame,
@@ -306,6 +307,32 @@ describe('engine payment evidence', () => {
     expect(f.h.attempts.size).toBe(1);
     expect(f.h.timers.size).toBe(timerCount);
     expect(f.h.events).toHaveLength(0);
+  });
+
+  it('finishes the match for the player and pays it later when the wallet service refuses', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const f = fixture('hosted');
+    const { a, b } = await playingPair(f);
+    await finish(f, alice, a);
+    f.h.failNext('send.before', new PayoutRefused(new Error('HTTP 429')));
+    // The refusal is not the player's problem: the last move still answers.
+    await expect(finish(f, bob, b)).resolves.toMatchObject({ round: { id: b } });
+    expect(f.h.transfers).toHaveLength(0);
+    const held = [...f.h.references.values()].at(-1)!;
+    const document = async () =>
+      (await f.h.store.readJson<MatchDocument>(String(held.meta.path)))!.value;
+    expect((await document()).payout).toMatchObject({ status: 'pending', attempt: { held: true } });
+
+    await f.engine.get(alice, a);
+    await f.h.flush();
+    expect(f.h.sends).toHaveLength(1);
+
+    f.h.advance(12 * 60_000);
+    f.h.expireAttempt(String(held.meta.token));
+    await f.h.flush();
+    expect(f.h.transfers).toHaveLength(1);
+    expect((await document()).payout).toMatchObject({ status: 'paid' });
+    log.mockRestore();
   });
 
   it('refunds a mismatched receipt to its actual payer and for its actual whole-cent amount', async () => {

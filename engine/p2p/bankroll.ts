@@ -50,6 +50,25 @@ export class PayoutReceiptMismatch extends Error {
   }
 }
 
+/** The wallet service refused a hosted payout for now. Nothing was sent. */
+export class PayoutRefused extends Error {
+  constructor(cause: unknown) {
+    super('The wallet service refused the payout for now; nothing was sent', { cause });
+    this.name = 'PayoutRefused';
+  }
+}
+
+const TOO_MANY_REQUESTS = 429;
+
+/**
+ * Only a rate limit counts: it is answered before anything is signed. Every
+ * other failure keeps its claim, because money may have moved.
+ */
+function rateLimited(error: unknown): boolean {
+  if (!(error instanceof PayError) || error.code !== 'send_failed') return false;
+  return (error.cause as { status?: unknown } | undefined)?.status === TOO_MANY_REQUESTS;
+}
+
 export interface BankrollPrimitives {
   reference(input: {
     origin: string;
@@ -66,7 +85,10 @@ export interface BankrollPrimitives {
     recipients: PayRecipient[];
     memo: string;
   }): Promise<PreparedPayout>;
-  /** The engine must durably claim a hosted attempt before its single send. */
+  /**
+   * The engine must durably claim a hosted attempt before its single send.
+   * Throws PayoutRefused when the wallet service turned it away unsent.
+   */
   send(attempt: PreparedPayout, payee: string): Promise<string>;
   /** Transient failures throw so the originating webhook remains retryable. */
   reconcile(attempt: PreparedPayout): Promise<PayoutEvidence>;
@@ -198,7 +220,13 @@ export function createBankrollPrimitives(options: {
       if (attempt.mode === 'signed') signedIdentity(attempt);
       else if (attempt.signature !== null)
         throw new Error('A submitted hosted payout must be reconciled, not resent');
-      const sent = await sendPayout(attempt.transaction, { signer });
+      let sent: { signature: string };
+      try {
+        sent = await sendPayout(attempt.transaction, { signer });
+      } catch (error) {
+        if (attempt.mode === 'hosted' && rateLimited(error)) throw new PayoutRefused(error);
+        throw error;
+      }
       if (attempt.mode === 'signed' && sent.signature !== attempt.signature)
         throw new Error('Payout signer returned a different transaction signature');
       return sent.signature;
