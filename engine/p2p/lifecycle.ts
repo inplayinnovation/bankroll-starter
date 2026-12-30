@@ -10,12 +10,22 @@ import {
 import type {
   AppEvent,
   BankrollWebhookHandlers,
+  MatchmakingPayoutRequested,
   ReferenceConfirmed,
 } from '@joinbankroll/sdk/webhooks';
 
 import { createBankrollPrimitives } from './bankroll';
 import { createDeadlines } from './deadlines';
-import type { EventMeta, MatchDocument, Round, Purpose } from './model';
+import { createLiquidBridge, type LiquidStatus } from './liquid';
+import type {
+  EventMeta,
+  LiquidPayoutDocument,
+  LiquidRoundIndex,
+  LiquidRoundLedger,
+  MatchDocument,
+  Round,
+  Purpose,
+} from './model';
 import { createPayments } from './payments';
 import { createPersistence } from './storage';
 import {
@@ -90,6 +100,13 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
     watchSeconds: (id) => (options.treasury.signer(id).signTransaction ? 900 : 86_400),
   });
   const offers = options.offers ?? { default: {} };
+  const liquidEnabled = (options.liquid?.enabled ?? true) && Boolean(game.humanSim);
+  const liquidBridge = liquidEnabled
+    ? (options.liquid?.bridge ?? createLiquidBridge({ apiUrl: options.liquid?.apiUrl }))
+    : null;
+  const liquidRoundPath = (id: string) => `${namespace}/liquid-rounds/${id}.json`;
+  const liquidLedgerPath = (id: string) => `${namespace}/liquid-ledger/${id}.json`;
+  const liquidPayoutPath = (obligationId: string) => `${namespace}/liquid-payouts/${obligationId}.json`;
   // A creator fee over the limit stops the engine here, so the app's build
   // fails and no player pays into such an offer.
   for (const [offerId, { creatorFeeBps }] of Object.entries(offers)) {
@@ -245,7 +262,19 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
   }
 
   async function adopt(path: string, ticket: Ticket<Json>): Promise<Entry> {
+    if ((ticket as { state: string }).state === 'liquid') {
+      return deadlines.update<Entry>(path, (entry) => ({
+        value: {
+          ...entry,
+          cancelled: false,
+          cancelRequested: false,
+          liquid: entry.liquid ? { ...entry.liquid, retired: true } : entry.liquid,
+        },
+        deadlines: { queue: null },
+      }));
+    }
     return deadlines.update<Entry>(path, (entry) => {
+      if (entry.liquid?.retired) return { value: entry };
       if (entry.ticket?.state === 'matched') {
         if (ticket.state === 'matched' && !equal(entry.ticket.match, ticket.match))
           throw new Error('Match changed');
@@ -597,9 +626,58 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
       }));
   }
 
+  async function publishLiquidPlay(path: string): Promise<void> {
+    if (!liquidBridge) return;
+    const entry = await required<Entry>(path);
+    if (
+      !entry.liquid?.enrolled ||
+      !entry.liquid.admitted ||
+      entry.liquid.completed ||
+      entry.cancelled ||
+      !entry.finish ||
+      entry.finish.result === null
+    )
+      return;
+    const rules = definition(entry);
+    if (!rules.humanSim) return;
+    const score = rules.humanSim.scoreResult(copy(entry.finish.result));
+    if (!Number.isFinite(score)) return;
+    await liquidBridge.complete(entry.origin, {
+      roundId: entry.id,
+      score,
+      startedAt: entry.play?.startedAt ?? entry.createdAt,
+      finishedAt: now(),
+    });
+    await store.change<Entry>(path, (current) =>
+      current.liquid && !current.liquid.completed
+        ? { ...current, liquid: { ...current.liquid, completed: true } }
+        : current,
+    );
+  }
+
   async function resume(path: string, at: number): Promise<Entry> {
     let entry = await required<Entry>(path);
     if (!entry.receipt) return entry;
+    if (entry.liquid?.enrolled && !entry.liquid.admitted && !entry.paymentRejected && entry.payment && entry.queueExpiresAt) {
+      await liquidBridge?.admit(entry.origin, {
+        roundId: entry.id,
+        reference: entry.payment.reference,
+        signature: entry.receipt.signature,
+        slot: entry.receipt.slot,
+        expiresAt: entry.queueExpiresAt,
+      });
+      entry = await store.change<Entry>(path, (current) =>
+        current.liquid && !current.liquid.admitted
+          ? { ...current, liquid: { ...current.liquid, admitted: true } }
+          : current,
+      );
+    }
+    if (entry.liquid?.retired) {
+      entry = await advance(path, at);
+      if (entry.finish || entry.issue) await clearTimers(path, ['game', 'no-show', 'queue']);
+      await publishLiquidPlay(path);
+      return required<Entry>(path);
+    }
     const knownMatch = matched(entry);
     if (knownMatch) {
       await processMatch(knownMatch, entry, at);
@@ -613,20 +691,29 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
     const matchmaking = primitives.matchmaking(entry.origin);
     if (shouldCancel) {
       entry = await adopt(path, await matchmaking.cancelTicket(entry.id));
-      if (matched(entry)) await processMatch(matched(entry)!, entry, at);
-      else {
+      if (entry.liquid?.retired) {
+        await clearTimers(path, ['queue']);
+      } else if (matched(entry)) {
+        await processMatch(matched(entry)!, entry, at);
+      } else {
         await refund(path);
         await clearTimers(path, ['queue', 'no-show', 'game']);
       }
     } else if (entry.ticketInput) {
       entry = await adopt(path, await matchmaking.createTicket(entry.ticketInput));
-      if (matched(entry)) await processMatch(matched(entry)!, entry, at);
-      else if (entry.cancelled) {
+      if (entry.liquid?.retired) {
+        entry = await advance(path, at);
+        if (entry.finish || entry.issue) await clearTimers(path, ['game', 'no-show', 'queue']);
+        await publishLiquidPlay(path);
+      } else if (matched(entry)) {
+        await processMatch(matched(entry)!, entry, at);
+      } else if (entry.cancelled) {
         await refund(path);
         await clearTimers(path, ['queue', 'no-show', 'game']);
       } else {
         entry = await advance(path, at);
         if (entry.finish || entry.issue) await clearTimers(path, ['game', 'no-show']);
+        await publishLiquidPlay(path);
       }
     }
     return required<Entry>(path);
@@ -711,12 +798,13 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
     if (
       typeof value.path !== 'string' ||
       (!value.path.startsWith(`${namespace}/rounds/`) &&
-        !value.path.startsWith(`${namespace}/matches/`)) ||
+        !value.path.startsWith(`${namespace}/matches/`) &&
+        !value.path.startsWith(`${namespace}/liquid-payouts/`)) ||
       value.path.includes('..') ||
       typeof value.token !== 'string' ||
       !Number.isSafeInteger(value.baseRevision) ||
       Number(value.baseRevision) < 0 ||
-      !['payin', 'payout', 'deadline'].includes(String(value.kind))
+      !['payin', 'payout', 'deadline', 'liquid_payout'].includes(String(value.kind))
     )
       throw new Error('Invalid engine event metadata');
     if (value.kind === 'deadline' && !['queue', 'no-show', 'game'].includes(String(value.purpose)))
@@ -727,11 +815,12 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
   async function onEvent(event: AppEvent): Promise<void> {
     const meta = eventMeta(event);
     if (!meta) return;
-    type Owned = Entry | MatchDocument;
+    type Owned = Entry | MatchDocument | LiquidPayoutDocument;
     let document = await required<Owned>(meta.path);
     const active = (value: Owned) => {
       if (meta.kind === 'deadline')
         return (
+          value.kind !== 'liquid_payout' &&
           event.type === 'timer.fired' &&
           value.timers[meta.purpose!]?.token === meta.token &&
           value.timers[meta.purpose!]?.id === event.id
@@ -753,13 +842,23 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
       document = await required<Owned>(meta.path);
       if (!active(document)) return;
     }
-    if (meta.kind === 'payout') {
-      if (event.type === 'reference.confirmed')
+    if (meta.kind === 'payout' || meta.kind === 'liquid_payout') {
+      if (event.type === 'reference.confirmed') {
         await payments.confirm(meta.path, event.reference, event.signature);
-      else if (event.type === 'reference.expired')
+        if (document.kind === 'liquid_payout' && liquidBridge) {
+          await liquidBridge
+            .reportSubmitted(document.origin, document.obligationId, {
+              reference: event.reference,
+              signature: event.signature,
+            })
+            .catch(() => undefined);
+        }
+      } else if (event.type === 'reference.expired') {
         await payments.expire(meta.path, event.reference);
+      }
       return;
     }
+    if (document.kind === 'liquid_payout') return;
     if (document.kind === 'match') {
       const admission = document.match.tickets.find((item) => !synthetic(item.input.player));
       if (!admission) throw new Error('Match has no real player');
@@ -897,6 +996,13 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
             signature: payout.signature,
           }
         : null,
+      liquid: entry.liquid
+        ? {
+            enrolled: entry.liquid.enrolled,
+            retired: entry.liquid.retired,
+            termsVersion: entry.liquid.termsVersion,
+          }
+        : null,
       issue,
     };
   }
@@ -930,25 +1036,85 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
 
   async function enter(
     actor: Actor,
-    input: { commandId: string; offerId?: string },
+    input: { commandId: string; offerId?: string; liquid?: boolean },
   ): Promise<CommandResult<V, R>> {
     identifier(actor.wallet);
     const key = commandKey(input.commandId);
     const offerId = input.offerId ?? 'default';
+    const wantLiquid = input.liquid === true;
     identifier(offerId);
-    const fingerprint = canonical({ type: 'enter', offerId });
+    const fingerprint = canonical({ type: 'enter', offerId, ...(wantLiquid ? { liquid: true } : {}) });
     const intentPath = `${namespace}/commands/${hash(actor.wallet)}/${key}.json`;
     type Intent = { revision: number; fingerprint: string; round: Entry };
     let intent = (await store.read<Intent>(intentPath))?.value;
     if (!intent) {
       if (!Object.hasOwn(offers, offerId)) throw new EngineError('unknown_offer');
+      if (wantLiquid && !liquidBridge) {
+        throw new EngineError('liquid_unavailable', 'Liquid Matchmaking is not enabled on this game.');
+      }
       const at = now();
       const id = `${String(1_000_000_000_000_000 - at).padStart(16, '0')}-${randomUUID().replaceAll('-', '')}`;
-      const challenge = copy(game.parseChallenge(game.challenge(randomUUID())));
       const origin = await options.origin();
       const url = new URL(origin);
       if (!['http:', 'https:'].includes(url.protocol) || url.origin !== origin)
         throw new EngineError('invalid_origin');
+      const terms = termsFor(
+        game.id,
+        game.version,
+        game.durationMs,
+        game.submissionGraceMs ?? 0,
+        offerId,
+        offers[offerId],
+        options.treasury.terms(),
+      );
+      let seed: string = randomUUID();
+      let payment: Entry['payment'] = null;
+      let liquidState: Entry['liquid'] = null;
+      const path = roundPath(actor.wallet, id);
+      if (wantLiquid && liquidBridge) {
+        const token = randomUUID();
+        const reference = await primitives.reference({
+          origin,
+          meta: { engine: namespace, kind: 'payin', path, token, baseRevision: 0 },
+        });
+        if (Date.parse(reference.expiresAt) <= now())
+          throw new Error('Entry reference expired during preparation');
+        let prepared;
+        try {
+          prepared = await liquidBridge.prepare(origin, {
+            roundId: id,
+            offerId,
+            player: actor.wallet,
+            reference: reference.reference,
+            expiresAt: at + terms.queueWindowMs,
+          });
+        } catch {
+          throw new EngineError('liquid_unavailable', 'Liquid Matchmaking is temporarily unavailable.');
+        }
+        seed = prepared.seed;
+        payment = {
+          amountCents: terms.entryCents,
+          ...reference,
+          memo: `p2p:entry:${id}`,
+          idempotencyKey: token,
+          signature: null,
+        };
+        liquidState = {
+          enrolled: true,
+          seed: prepared.seed,
+          calibrationId: prepared.calibrationId,
+          termsVersion: prepared.termsVersion,
+          admitted: false,
+          completed: false,
+          retired: false,
+        };
+        await store.create<LiquidRoundIndex>(liquidRoundPath(id), {
+          revision: 0,
+          wallet: actor.wallet,
+          roundPath: path,
+        });
+      }
+      const challenge = copy(game.parseChallenge(game.challenge(seed)));
       const round: Entry = {
         schema: 1,
         kind: 'round',
@@ -960,17 +1126,9 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
         createdAt: at,
         gameId: game.id,
         version: game.version,
-        terms: termsFor(
-          game.id,
-          game.version,
-          game.durationMs,
-          game.submissionGraceMs ?? 0,
-          offerId,
-          offers[offerId],
-          options.treasury.terms(),
-        ),
+        terms,
         challenge,
-        payment: null,
+        payment,
         receipt: null,
         paymentRejected: false,
         queueExpiresAt: null,
@@ -984,6 +1142,7 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
         commands: { [key]: { fingerprint, acceptedAt: at, sequence: 0 } },
         timers: {},
         payout: null,
+        liquid: liquidState,
         issue: null,
       };
       intent = await store.create<Intent>(intentPath, { revision: 0, fingerprint, round });
@@ -1180,10 +1339,132 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
     return view(await required<Entry>(path));
   }
 
+  async function handleLiquidPayout(event: MatchmakingPayoutRequested): Promise<void> {
+    if (!liquidBridge) return;
+    const origin = await options.origin();
+    const ob = await liquidBridge.getObligation(origin, event.obligationId);
+    if (ob.state === 'paid') return;
+
+    const index = (await store.read<LiquidRoundIndex>(liquidRoundPath(ob.fromRoundId)))?.value;
+    if (!index) throw new Error(`Unknown Liquid round ${ob.fromRoundId}`);
+    const entry = await required<Entry>(index.roundPath);
+    if (!entry.liquid?.enrolled || !entry.receipt || entry.paymentRejected) {
+      throw new Error(`Round ${ob.fromRoundId} is not an admitted Liquid entry`);
+    }
+    if (
+      ob.mint !== entry.receipt.mint ||
+      ob.treasury !== entry.terms.payee ||
+      !Number.isSafeInteger(ob.playerCents) ||
+      ob.playerCents <= 0 ||
+      !Number.isSafeInteger(ob.creatorCents) ||
+      ob.creatorCents < 0 ||
+      (ob.kind !== 'prize' && ob.creatorCents !== 0)
+    ) {
+      throw new Error(`Liquid obligation ${ob.id} failed local verification`);
+    }
+
+    const totalCents = ob.playerCents + ob.creatorCents;
+    const ledgerPath = liquidLedgerPath(entry.id);
+    await store.create<LiquidRoundLedger>(ledgerPath, {
+      revision: 0,
+      claimedCents: 0,
+      obligations: {},
+    });
+    // Independently enforce on the game's own store that cumulative payouts
+    // for a round can NEVER exceed what the player paid into this round.
+    await store.change<LiquidRoundLedger>(ledgerPath, (ledger) => {
+      if (Object.hasOwn(ledger.obligations, ob.id)) {
+        if (ledger.obligations[ob.id] !== totalCents) {
+          throw new Error(`Liquid obligation ${ob.id} amount changed`);
+        }
+        return ledger;
+      }
+      if (ledger.claimedCents + totalCents > entry.receipt!.amountCents) {
+        throw new Error(`Liquid obligations exceed paid amount for round ${entry.id}`);
+      }
+      return {
+        ...ledger,
+        claimedCents: ledger.claimedCents + totalCents,
+        obligations: { ...ledger.obligations, [ob.id]: totalCents },
+      };
+    });
+
+    const payoutDocPath = liquidPayoutPath(ob.id);
+    const recipients: PayRecipient[] = [{ to: ob.toWallet, amountCents: ob.playerCents }];
+    if (ob.creatorCents > 0 && ob.creatorWallet !== ob.treasury) {
+      const existing = recipients.find((r) => r.to === ob.creatorWallet);
+      if (existing) existing.amountCents += ob.creatorCents;
+      else recipients.push({ to: ob.creatorWallet, amountCents: ob.creatorCents });
+    }
+
+    await store.create<LiquidPayoutDocument>(payoutDocPath, {
+      schema: 1,
+      kind: 'liquid_payout',
+      revision: 0,
+      obligationId: ob.id,
+      fromRoundId: entry.id,
+      origin: entry.origin,
+      payout: null,
+    });
+
+    for (let count = 0; count < 20; count++) {
+      const doc = await required<LiquidPayoutDocument>(payoutDocPath);
+      if (doc.payout) {
+        await payments.send(payoutDocPath);
+        const latest = await required<LiquidPayoutDocument>(payoutDocPath);
+        if (latest.payout) {
+          await liquidBridge.reportSubmitted(entry.origin, ob.id, {
+            reference: latest.payout.attempt.reference,
+            ...(latest.payout.attempt.signature ? { signature: latest.payout.attempt.signature } : {}),
+          });
+        }
+        return;
+      }
+      const installed = await payments.install<LiquidPayoutDocument>(
+        payoutDocPath,
+        doc.revision,
+        {
+          id: `liquid:${ob.id}`,
+          payee: ob.treasury,
+          recipients,
+          memo: ob.memo,
+        },
+        (current, payout) => ({ ...current, payout }),
+      );
+      if (installed) {
+        await payments.send(payoutDocPath);
+        const latest = await required<LiquidPayoutDocument>(payoutDocPath);
+        if (latest.payout) {
+          await liquidBridge.reportSubmitted(entry.origin, ob.id, {
+            reference: latest.payout.attempt.reference,
+            ...(latest.payout.attempt.signature ? { signature: latest.payout.attempt.signature } : {}),
+          });
+        }
+        return;
+      }
+    }
+    throw new Error('Liquid payout preparation contended');
+  }
+
+  async function liquidStatus(): Promise<LiquidStatus> {
+    if (!liquidBridge) return { open: false, termsVersion: 'liquid-v1', offers: {} };
+    const origin = await options.origin();
+    return liquidBridge.status(origin);
+  }
+
+  async function liquidResult(actor: Actor, roundId: string): Promise<unknown | null> {
+    if (!liquidBridge) return null;
+    identifier(actor.wallet);
+    const entry = await required<Entry>(roundPath(actor.wallet, roundId));
+    if (!entry.liquid?.enrolled) return null;
+    return liquidBridge.receipt(entry.origin, { roundId: entry.id, player: actor.wallet });
+  }
+
   const webhook: BankrollWebhookHandlers = {
     onConfirmed: onEvent,
     onExpired: onEvent,
     onFired: onEvent,
+    onPayoutRequested: handleLiquidPayout,
   };
   return {
     enter,
@@ -1197,6 +1478,8 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
     history,
     inspect,
     reconcile,
+    liquidStatus,
+    liquidResult,
     webhook,
   };
 }

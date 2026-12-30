@@ -1,6 +1,7 @@
 import { bankroll } from '@joinbankroll/sdk';
 import { bankrollFetch } from '@joinbankroll/sdk/react';
 
+import type { LiquidStatus } from './liquid';
 import type { EngineReply, EngineRequest, RoundReply } from './protocol';
 import { EngineError, type PaymentRequest, type RoundView } from './types';
 
@@ -22,7 +23,7 @@ export interface P2PClientOptions {
   requestTimeoutMs?: number;
 }
 export interface P2PClient<V, R> {
-  play(input?: { offerId?: string }): Promise<RoundView<V, R>>;
+  play(input?: { offerId?: string; liquid?: boolean }): Promise<RoundView<V, R>>;
   resume(roundId?: string): Promise<RoundView<V, R>>;
   act(action: unknown): Promise<RoundView<V, R>>;
   get(roundId: string): Promise<RoundView<V, R>>;
@@ -30,6 +31,8 @@ export interface P2PClient<V, R> {
     cursor?: string;
     limit?: number;
   }): Promise<{ rounds: RoundView<V, R>[]; cursor: string | null }>;
+  liquidStatus(): Promise<LiquidStatus>;
+  liquidResult(roundId: string): Promise<unknown | null>;
   subscribe(listener: () => void): () => void;
   getSnapshot(): P2PSnapshot<V, R>;
   dispose(): void;
@@ -39,6 +42,7 @@ type Intent = {
   version: 1;
   commandId: string;
   offerId: string;
+  liquid?: boolean;
   roundId: string | null;
   charge: 'new' | 'requested' | 'confirmed';
   pending: Extract<EngineRequest, { type: 'act' }> | null;
@@ -226,7 +230,13 @@ export function createP2PClient<V, R>(options: P2PClientOptions): P2PClient<V, R
                 data.error?.message ?? 'The game could not be reached.',
                 response.status >= 500 || response.status === 429,
               );
-            if (!data || (data.kind !== 'round' && data.kind !== 'history'))
+            if (
+              !data ||
+              (data.kind !== 'round' &&
+                data.kind !== 'history' &&
+                data.kind !== 'liquidStatus' &&
+                data.kind !== 'liquidResult')
+            )
               throw new Error('Invalid engine response');
             return data as EngineReply<V, R>;
           })(),
@@ -254,13 +264,14 @@ export function createP2PClient<V, R>(options: P2PClientOptions): P2PClient<V, R
         type: 'play',
         commandId: value.commandId,
         offerId: value.offerId,
+        ...(value.liquid ? { liquid: true } : {}),
       });
     } catch (error) {
       // These rejections happen before entry creation. An invalid offer must
       // not trap the player in an intent the server can never accept.
       if (
         error instanceof TransportError &&
-        ['unknown_offer', 'invalid_request'].includes(error.code)
+        ['unknown_offer', 'invalid_request', 'liquid_unavailable'].includes(error.code)
       ) {
         storage().removeItem(storageKey);
         intent = null;
@@ -437,7 +448,8 @@ export function createP2PClient<V, R>(options: P2PClientOptions): P2PClient<V, R
   const client: P2PClient<V, R> = {
     play(input = {}) {
       const offerId = input.offerId ?? 'default';
-      return run(`play:${offerId}`, async () => {
+      const liquid = input.liquid === true;
+      return run(`play:${offerId}:${liquid ? 'liquid' : 'native'}`, async () => {
         publish({ ...snapshot, phase: 'starting', error: null });
         let value = load();
         if (value?.roundId) {
@@ -460,6 +472,7 @@ export function createP2PClient<V, R>(options: P2PClientOptions): P2PClient<V, R
             version: 1,
             commandId: crypto.randomUUID(),
             offerId,
+            ...(liquid ? { liquid: true } : {}),
             roundId: null,
             charge: 'new',
             pending: null,
@@ -556,6 +569,16 @@ export function createP2PClient<V, R>(options: P2PClientOptions): P2PClient<V, R
       const reply = await request({ type: 'history', ...input });
       if (reply.kind !== 'history') throw new EngineError('invalid_response');
       return { rounds: reply.rounds, cursor: reply.cursor };
+    },
+    async liquidStatus() {
+      const reply = await request({ type: 'liquidStatus' });
+      if (reply.kind !== 'liquidStatus') throw new EngineError('invalid_response');
+      return reply.status;
+    },
+    async liquidResult(roundId) {
+      const reply = await request({ type: 'liquidResult', roundId });
+      if (reply.kind !== 'liquidResult') throw new EngineError('invalid_response');
+      return reply.result;
     },
     subscribe(listener) {
       alive();

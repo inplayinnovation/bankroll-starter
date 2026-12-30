@@ -196,9 +196,36 @@ export const POST = bankrollWebhook(duel.webhook);
 ```
 
 The SDK wrapper verifies deliveries before dispatching `onConfirmed`,
-`onExpired` or `onFired`. The engine completes each event's consequences;
-operational failures propagate so Bankroll can redeliver. Do not replace
-failures with a successful acknowledgement.
+`onExpired`, `onFired`, or `onPayoutRequested` (for Liquid Matchmaking). The
+engine completes each event's consequences; operational failures propagate so
+Bankroll can redeliver. Do not replace failures with a successful
+acknowledgement.
+
+## Liquid Matchmaking (automatic)
+
+Supply `humanSim` on `defineGame(...)` (with `inputRegime`, `pointerToAction`
+or `simulateAction`, and `scoreResult` whose numeric order agrees with
+`compare`, including ties). The engine and webhook handle Liquid registration,
+rotated calibrated seeds, score publishing, payouts, and 24-hour refunds
+automatically.
+
+In your UI, wire the built-in Liquid controls from `engine/p2p/liquid-ui`:
+
+```tsx
+import {
+  isLiquidRound,
+  LiquidResultButton,
+  useLiquidMatchmaking,
+} from '../../engine/p2p/liquid-ui';
+
+const liquid = useLiquidMatchmaking(game, 'default');
+// Beside your entry button:
+{liquid.control}
+// In your play click handler:
+await game.play({ offerId: 'default', ...liquid.takeChoice() });
+// On finished/waiting rounds:
+{isLiquidRound(round) && <LiquidResultButton client={game} roundId={round.id} />}
+```
 
 Live references, matchmaking and timers require the verified app credentials
 and webhook secret described in [.env.example](../../.env.example):

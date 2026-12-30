@@ -43,6 +43,38 @@ export interface CommandReceipt {
   acceptedAt: number;
 }
 
+export interface RoundLiquidState {
+  enrolled: boolean;
+  seed: string;
+  calibrationId: string;
+  termsVersion: string;
+  admitted: boolean;
+  completed: boolean;
+  retired: boolean;
+}
+
+export interface LiquidPayoutDocument {
+  schema: 1;
+  kind: 'liquid_payout';
+  revision: number;
+  obligationId: string;
+  fromRoundId: string;
+  origin: string;
+  payout: Payout | null;
+}
+
+export interface LiquidRoundLedger {
+  revision: number;
+  claimedCents: number;
+  obligations: Record<string, number>;
+}
+
+export interface LiquidRoundIndex {
+  revision: number;
+  wallet: string;
+  roundPath: string;
+}
+
 export interface Round<C, S, R> {
   schema: 1;
   kind: 'round';
@@ -77,6 +109,7 @@ export interface Round<C, S, R> {
   commands: Record<string, CommandReceipt>;
   timers: Partial<Record<Purpose, TimerSlot>>;
   payout: Payout | null;
+  liquid?: RoundLiquidState | null;
   issue: string | null;
 }
 
@@ -105,9 +138,10 @@ export interface MatchDocument {
 
 export interface EventMeta {
   engine: string;
-  kind: 'payin' | 'payout' | 'deadline';
+  kind: 'payin' | 'payout' | 'deadline' | 'liquid_payout';
   path: string;
   token: string;
   baseRevision: number;
   purpose?: Purpose;
+  obligationId?: string;
 }

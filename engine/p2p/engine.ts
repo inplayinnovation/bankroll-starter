@@ -26,12 +26,21 @@ function request(value: unknown): EngineRequest {
   };
   switch (input.type) {
     case 'play':
-      keys(['type', 'commandId', 'offerId']);
+      keys(['type', 'commandId', 'offerId', 'liquid']);
+      if (Object.hasOwn(input, 'liquid') && typeof input.liquid !== 'boolean')
+        throw new EngineError('invalid_request');
       return {
         type: 'play',
         commandId: text('commandId'),
         ...(Object.hasOwn(input, 'offerId') ? { offerId: text('offerId') } : {}),
+        ...(input.liquid === true ? { liquid: true } : {}),
       };
+    case 'liquidStatus':
+      keys(['type']);
+      return { type: 'liquidStatus' };
+    case 'liquidResult':
+      keys(['type', 'roundId']);
+      return { type: 'liquidResult', roundId: text('roundId') };
     case 'resume':
     case 'get':
       keys(['type', 'roundId']);
@@ -130,6 +139,10 @@ export function createP2PEngine<C, S, A, R, V>(options: EngineOptions<C, S, A, R
         const page = await lifecycle.history(actor, input);
         return { kind: 'history', rounds: page.rounds.map(playerView), cursor: page.cursor };
       }
+      case 'liquidStatus':
+        return { kind: 'liquidStatus', status: await lifecycle.liquidStatus() };
+      case 'liquidResult':
+        return { kind: 'liquidResult', result: await lifecycle.liquidResult(actor, input.roundId) };
     }
   }
 

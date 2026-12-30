@@ -18,6 +18,7 @@ const clientErrors: Readonly<Record<string, number>> = {
   invalid_limit: 400,
   invalid_cursor: 400,
   unknown_offer: 400,
+  liquid_unavailable: 409,
   command_conflict: 409,
   stale_sequence: 409,
   needs_attention: 409,

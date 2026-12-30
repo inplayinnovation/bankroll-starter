@@ -2,6 +2,7 @@ import type { ConfirmedCharge, PayRecipient, PaymentSigner } from '@joinbankroll
 import type { StoreBackend } from '@joinbankroll/sdk/store';
 
 import type { BankrollPrimitives } from './bankroll';
+import type { LiquidBridge } from './liquid';
 
 export interface Actor {
   wallet: string;
@@ -22,11 +23,54 @@ export interface GameContext<Challenge> {
   now: number;
 }
 
+/** A Seed Lab gesture in screen points and milliseconds from the round start. */
+export interface ScreenPointerGesture {
+  readonly startXPt: number;
+  readonly startYPt: number;
+  readonly endXPt: number;
+  readonly endYPt: number;
+  readonly pressedAtMs: number;
+  readonly releasedAtMs: number;
+  readonly viewport: {
+    readonly widthPt: number;
+    readonly heightPt: number;
+    readonly touchSampleHz: number;
+  };
+}
+
+/** Offline simulation only. This binding cannot authorize paid matchmaking. */
+export interface StarterHumanSimBinding<Challenge, State, Action, Result> {
+  readonly inputRegime: {
+    readonly spatial:
+      'none' | 'ballistic_flick' | 'moving_reticle_lead' | 'stationary_reticle_release';
+    readonly timing: 'self_paced' | 'aperiodic_intercept' | 'rhythmic_sync';
+    readonly holdLimitMs?: number;
+  };
+  pointerToAction(
+    gesture: ScreenPointerGesture,
+    state: Readonly<State>,
+    context: GameContext<Challenge>,
+  ): Action;
+  /**
+   * Optional skill-parameterized action generator for discrete-key, card, or
+   * puzzle games where pointer gestures do not apply. `skill` is in [0, 1]
+   * and `rng()` returns deterministic floats in [0, 1).
+   */
+  simulateAction?(
+    input: { skill: number; rng: () => number; stepIndex: number },
+    state: Readonly<State>,
+    context: GameContext<Challenge>,
+  ): { action: Action; elapsedMs: number } | null;
+  /** Return a finite number ordered like compare(). Higher means better. */
+  scoreResult(result: Readonly<Result>): number;
+}
+
 export interface GameDefinition<Challenge, State, Action, Result, View> {
   id: string;
   version: number;
   durationMs: number;
   submissionGraceMs?: number;
+  humanSim?: StarterHumanSimBinding<Challenge, State, Action, Result>;
   challenge(seed: string): Challenge;
   parseChallenge(value: unknown): Challenge;
   parseAction(value: unknown): Action;
@@ -129,6 +173,8 @@ export interface EngineOptions<C, S, A, R, V> {
   namespace?: string;
   /** Primitive/clock substitution for isolated tests. Normal apps omit these. */
   primitives?: BankrollPrimitives;
+  /** Liquid Matchmaking bridge configuration. Auto-enabled when game.humanSim is present. */
+  liquid?: { enabled?: boolean; apiUrl?: string; bridge?: LiquidBridge };
   now?: () => number;
   /** Operator methods deny access unless this server-side authorizer is supplied. */
   authorizeOperator?: (actor: Actor) => boolean | Promise<boolean>;
@@ -186,6 +232,11 @@ export interface RoundSnapshot<View, Result> {
     kind: 'prize' | 'refund';
     status: 'pending' | 'sent' | 'paid' | 'needs_attention';
     signature: string | null;
+  } | null;
+  liquid?: {
+    enrolled: boolean;
+    retired: boolean;
+    termsVersion: string;
   } | null;
   issue: string | null;
 }
