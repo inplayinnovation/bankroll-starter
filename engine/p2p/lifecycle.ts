@@ -1348,6 +1348,26 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
     await payments.reconcile(
       entry.payout ? path : matched(entry) ? matchPath(matched(entry)!.id) : path,
     );
+    if (entry.liquid?.enrolled) {
+      const ledger = (await store.read<LiquidRoundLedger>(liquidLedgerPath(entry.id)))?.value;
+      if (ledger) {
+        for (const obId of Object.keys(ledger.obligations)) {
+          const docPath = liquidPayoutPath(obId);
+          const existing = (await store.read<LiquidPayoutDocument>(docPath))?.value;
+          if (!existing?.payout) continue;
+          await payments.reconcile(docPath);
+          const latest = await required<LiquidPayoutDocument>(docPath);
+          if (latest.payout && !latest.payout.attempt.held && liquidBridge) {
+            await liquidBridge.reportSubmitted(entry.origin, obId, {
+              reference: latest.payout.attempt.reference,
+              ...(latest.payout.attempt.signature
+                ? { signature: latest.payout.attempt.signature }
+                : {}),
+            });
+          }
+        }
+      }
+    }
     return view(await required<Entry>(path));
   }
 
