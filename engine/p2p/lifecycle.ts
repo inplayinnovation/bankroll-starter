@@ -846,15 +846,24 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
       if (event.type === 'reference.confirmed') {
         await payments.confirm(meta.path, event.reference, event.signature);
         if (document.kind === 'liquid_payout' && liquidBridge) {
-          await liquidBridge
-            .reportSubmitted(document.origin, document.obligationId, {
-              reference: event.reference,
-              signature: event.signature,
-            })
-            .catch(() => undefined);
+          await liquidBridge.reportSubmitted(document.origin, document.obligationId, {
+            reference: event.reference,
+            signature: event.signature,
+          });
         }
       } else if (event.type === 'reference.expired') {
         await payments.expire(meta.path, event.reference);
+        if (document.kind === 'liquid_payout' && liquidBridge) {
+          const latest = await required<LiquidPayoutDocument>(meta.path);
+          if (latest.payout && !latest.payout.attempt.held) {
+            await liquidBridge.reportSubmitted(document.origin, document.obligationId, {
+              reference: latest.payout.attempt.reference,
+              ...(latest.payout.attempt.signature
+                ? { signature: latest.payout.attempt.signature }
+                : {}),
+            });
+          }
+        }
       }
       return;
     }
@@ -1415,7 +1424,7 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
       if (doc.payout) {
         await payments.send(payoutDocPath);
         const latest = await required<LiquidPayoutDocument>(payoutDocPath);
-        if (latest.payout) {
+        if (latest.payout && !latest.payout.attempt.held) {
           await liquidBridge.reportSubmitted(entry.origin, ob.id, {
             reference: latest.payout.attempt.reference,
             ...(latest.payout.attempt.signature ? { signature: latest.payout.attempt.signature } : {}),
@@ -1437,7 +1446,7 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
       if (installed) {
         await payments.send(payoutDocPath);
         const latest = await required<LiquidPayoutDocument>(payoutDocPath);
-        if (latest.payout) {
+        if (latest.payout && !latest.payout.attempt.held) {
           await liquidBridge.reportSubmitted(entry.origin, ob.id, {
             reference: latest.payout.attempt.reference,
             ...(latest.payout.attempt.signature ? { signature: latest.payout.attempt.signature } : {}),

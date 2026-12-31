@@ -9,8 +9,15 @@ import {
   type TransactionInstruction,
 } from '@solana/web3.js';
 
-import { createMatchmaking, type Json, type Matchmaking } from '@joinbankroll/sdk/matchmaking';
+import {
+  createMatchmaking,
+  MatchmakingError,
+  type Json,
+  type Matchmaking,
+  type Ticket,
+} from '@joinbankroll/sdk/matchmaking';
 import { isMockPayoutSignature, mockEnabled, mockPayoutReference } from '@joinbankroll/sdk/mock';
+import { loadAppSigningKey, signAppJwt } from './liquid';
 import {
   buildAndSignPayout,
   buildPayout,
@@ -150,10 +157,277 @@ function signedIdentity(attempt: PreparedPayout) {
   return { signature: attempt.signature, lastValidBlockHeight: attempt.lastValidBlockHeight };
 }
 
+const MATCHMAKING_SERVER_CODES = new Set([
+  'unauthenticated',
+  'app_not_verified',
+  'invalid_argument',
+  'ticket_conflict',
+  'queue_conflict',
+  'unavailable',
+]);
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const isFiniteNum = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value);
+
+function snapshotJson(value: unknown, ancestors = new Set<object>()): Json {
+  if (
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'boolean' ||
+    isFiniteNum(value)
+  ) {
+    return value;
+  }
+  if (typeof value !== 'object' || ancestors.has(value)) {
+    throw new MatchmakingError(
+      'invalid_argument',
+      'Matchmaking input must contain only plain, finite JSON values',
+    );
+  }
+  const array = Array.isArray(value);
+  if (
+    !array &&
+    Object.getPrototypeOf(value) !== Object.prototype &&
+    Object.getPrototypeOf(value) !== null
+  ) {
+    throw new MatchmakingError(
+      'invalid_argument',
+      'Matchmaking input must contain only plain, finite JSON values',
+    );
+  }
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  const keys = Reflect.ownKeys(descriptors);
+  if (array && keys.length !== (value as unknown[]).length + 1) {
+    throw new MatchmakingError(
+      'invalid_argument',
+      'Matchmaking input must contain only plain, finite JSON values',
+    );
+  }
+  ancestors.add(value);
+  try {
+    const entries: Array<[string, Json]> = [];
+    for (const key of keys) {
+      if (array && key === 'length') continue;
+      if (typeof key !== 'string') {
+        throw new MatchmakingError(
+          'invalid_argument',
+          'Matchmaking input must contain only plain, finite JSON values',
+        );
+      }
+      const descriptor = descriptors[key]!;
+      if (!descriptor.enumerable || !('value' in descriptor)) {
+        throw new MatchmakingError(
+          'invalid_argument',
+          'Matchmaking input must contain only plain, finite JSON values',
+        );
+      }
+      if (array && (!/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= (value as unknown[]).length)) {
+        throw new MatchmakingError(
+          'invalid_argument',
+          'Matchmaking input must contain only plain, finite JSON values',
+        );
+      }
+      entries.push([key, snapshotJson(descriptor.value, ancestors)]);
+    }
+    return array ? entries.map(([, item]) => item) : Object.fromEntries(entries);
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+function parseMatchmakingEndpoint(value: string, issuer: boolean): string {
+  try {
+    const url = new URL(value);
+    const host = url.hostname;
+    const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(host);
+    if (url.username || url.password || url.search || url.hash || url.pathname !== '/') {
+      throw new Error('bad url');
+    }
+    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback && !issuer)) {
+      throw new Error('bad protocol');
+    }
+    if (
+      issuer &&
+      (url.origin !== value ||
+        !host.includes('.') ||
+        host.startsWith('[') ||
+        /^\d+\.\d+\.\d+\.\d+$/.test(host) ||
+        ['.localhost', '.local', '.internal', '.home.arpa'].some((suffix) => host.endsWith(suffix)))
+    ) {
+      throw new Error('bad issuer');
+    }
+    return url.origin;
+  } catch {
+    throw new MatchmakingError(
+      'invalid_argument',
+      issuer
+        ? 'origin must be a canonical public HTTPS origin'
+        : 'apiUrl must be an HTTPS origin or loopback HTTP origin',
+    );
+  }
+}
+
+function validAdmission(value: unknown): value is { input: { id: string } } {
+  if (!isPlainRecord(value) || !isPlainRecord(value.input) || !isPlainRecord(value.input.queue)) {
+    return false;
+  }
+  return (
+    typeof value.input.id === 'string' &&
+    typeof value.input.player === 'string' &&
+    typeof value.input.queue.key === 'string' &&
+    value.input.queue.size === 2 &&
+    'payload' in value.input &&
+    'payload' in value &&
+    isFiniteNum(value.createdAt)
+  );
+}
+
+/**
+ * Runtime validator matching `@joinbankroll/sdk/matchmaking` plus `state: 'liquid'`
+ * so games pinned to SDK 0.39.2 cleanly adopt tickets retired into Liquid Matchmaking.
+ */
+function validMatchmakingTicket(value: unknown): boolean {
+  if (!isPlainRecord(value) || typeof value.id !== 'string') return false;
+  if (value.state === 'cancelled') {
+    return (
+      (value.admission === null ||
+        (validAdmission(value.admission) && value.admission.input.id === value.id)) &&
+      (value.reason === 'requested' || value.reason === 'expired') &&
+      isFiniteNum(value.cancelledAt)
+    );
+  }
+  if (!validAdmission(value.admission) || value.admission.input.id !== value.id) return false;
+  if (value.state === 'waiting' || value.state === 'liquid') return true;
+  if (value.state !== 'matched' || !isPlainRecord(value.match)) return false;
+  return (
+    typeof value.match.id === 'string' &&
+    typeof value.match.queue === 'string' &&
+    isFiniteNum(value.match.matchedAt) &&
+    'payload' in value.match &&
+    Array.isArray(value.match.tickets) &&
+    value.match.tickets.length === 2 &&
+    value.match.tickets.every(validAdmission)
+  );
+}
+
+function createLiquidAwareMatchmaking(options: {
+  origin: string;
+  apiUrl?: string;
+  key?: string;
+  fetch?: typeof fetch;
+}): Matchmaking<Json> {
+  if (mockEnabled()) return createMatchmaking<Json>({ origin: options.origin });
+  const origin = parseMatchmakingEndpoint(options.origin, true);
+  const apiUrl = parseMatchmakingEndpoint(
+    options.apiUrl ?? process.env.BANKROLL_API_URL ?? 'https://api.joinbankroll.com',
+    false,
+  );
+  const fetcher = options.fetch ?? fetch;
+
+  async function request<T>(
+    operation: 'createTicket' | 'listTickets' | 'cancelTicket',
+    input: unknown,
+  ): Promise<T> {
+    const sent = snapshotJson(input);
+    const body = JSON.stringify({ operation, input: sent });
+    let token: string;
+    try {
+      const key = loadAppSigningKey(options.key);
+      if (!key) throw new Error('missing key');
+      token = signAppJwt(origin, key);
+    } catch {
+      throw new MatchmakingError('unauthenticated', 'A valid app credential is required');
+    }
+    const signal = AbortSignal.timeout(30_000);
+    let response: Response;
+    try {
+      response = await fetcher(`${apiUrl}/api/matchmaking`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body,
+        cache: 'no-store',
+        redirect: 'error',
+        signal,
+      });
+    } catch {
+      throw new MatchmakingError(
+        'unavailable',
+        'Matchmaking outcome is unknown; retry the same input or list tickets',
+      );
+    }
+    let result: unknown;
+    try {
+      result = await response.json();
+    } catch {
+      throw new MatchmakingError(
+        signal.aborted ? 'unavailable' : 'invalid_response',
+        'Matchmaking reply could not be read; outcome is unknown',
+        response.status,
+      );
+    }
+    if (!response.ok) {
+      const code = isPlainRecord(result) ? result.error : undefined;
+      if (typeof code === 'string' && MATCHMAKING_SERVER_CODES.has(code)) {
+        throw new MatchmakingError(
+          code as ConstructorParameters<typeof MatchmakingError>[0],
+          `Bankroll refused matchmaking: ${code}`,
+          response.status,
+        );
+      }
+      throw new MatchmakingError(
+        'invalid_response',
+        'Unrecognized matchmaking refusal; outcome is unknown',
+        response.status,
+      );
+    }
+    try {
+      snapshotJson(result);
+    } catch {
+      throw new MatchmakingError(
+        'invalid_response',
+        'Invalid JSON in matchmaking reply; outcome is unknown',
+        response.status,
+      );
+    }
+    const valid =
+      operation === 'listTickets'
+        ? isPlainRecord(result) &&
+          Array.isArray(result.tickets) &&
+          result.tickets.every(validMatchmakingTicket) &&
+          (result.nextCursor === null || typeof result.nextCursor === 'string')
+        : validMatchmakingTicket(result) &&
+          isPlainRecord(sent) &&
+          isPlainRecord(result) &&
+          result.id === sent.id &&
+          (operation !== 'cancelTicket' || result.state !== 'waiting');
+    if (!valid) {
+      throw new MatchmakingError(
+        'invalid_response',
+        'Malformed matchmaking reply; outcome is unknown',
+        response.status,
+      );
+    }
+    return result as T;
+  }
+
+  return {
+    createTicket: (input) => request<Ticket<Json>>('createTicket', input),
+    listTickets: (query = {}) => request('listTickets', query),
+    cancelTicket: (id) =>
+      request<Awaited<ReturnType<Matchmaking<Json>['cancelTicket']>>>('cancelTicket', { id }),
+  };
+}
+
 /** SDK primitives plus complete hosted receipt inspection; persistence stays in the engine. */
 export function createBankrollPrimitives(options: {
   payoutSigner: (attemptId: string) => PaymentSigner;
   now?: () => number;
+  apiUrl?: string;
+  appKey?: string;
+  fetch?: typeof fetch;
 }): BankrollPrimitives {
   const now = options.now ?? (() => Date.now());
   const signerFor = (id: string, payee: string) => {
@@ -179,7 +453,12 @@ export function createBankrollPrimitives(options: {
     },
 
     matchmaking(origin) {
-      return createMatchmaking<Json>({ origin });
+      return createLiquidAwareMatchmaking({
+        origin,
+        apiUrl: options.apiUrl,
+        key: options.appKey,
+        fetch: options.fetch,
+      });
     },
 
     charge(signature, expected) {

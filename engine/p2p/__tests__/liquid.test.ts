@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,7 +8,29 @@ import { HSUSD_MINT } from '@joinbankroll/sdk/server';
 import type { StoreBackend } from '@joinbankroll/sdk/store';
 
 import { createP2PEngine, defineGame, type LiquidBridge } from '..';
-import type { BankrollPrimitives } from '../bankroll';
+import { createBankrollPrimitives, PayoutRefused, type BankrollPrimitives } from '../bankroll';
+
+const B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+function encodeBase58(buf: Buffer): string {
+  let num = 0n;
+  for (const byte of buf) num = (num << 8n) + BigInt(byte);
+  const chars: string[] = [];
+  while (num > 0n) {
+    chars.push(B58_ALPHABET[Number(num % 58n)]!);
+    num /= 58n;
+  }
+  for (let i = 0; i < buf.length && buf[i] === 0; i++) chars.push('1');
+  return chars.reverse().join('');
+}
+
+function makeTestAppKey(): string {
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const privDer = privateKey.export({ format: 'der', type: 'pkcs8' });
+  const pubJwk = publicKey.export({ format: 'jwk' });
+  const seed = privDer.subarray(privDer.length - 32);
+  const pub = Buffer.from(pubJwk.x!, 'base64url');
+  return encodeBase58(Buffer.concat([seed, pub]));
+}
 
 function memoryStore(): StoreBackend {
   const data = new Map<string, { value: unknown; version: number }>();
@@ -268,6 +291,296 @@ describe('Starter built-in Liquid Matchmaking', () => {
       engine.webhook.onPayoutRequested!({ type: 'matchmaking.payout_requested', obligationId: ob2, revision: 1 }),
     ).rejects.toThrow(/exceed paid amount/);
     expect(sentPayouts).toHaveLength(1);
+  });
+
+  it('accepts state="liquid" through the real createBankrollPrimitives HTTP matchmaking client on createTicket, cancelTicket, listTickets, resume, and 24h timer expiry', async () => {
+    const prevMock = process.env.BANKROLL_MOCK;
+    delete process.env.BANKROLL_MOCK;
+    try {
+      const appKey = makeTestAppKey();
+      const store = memoryStore();
+      let clock = 1_750_000_000_000;
+      let workerRetired = false;
+      let storedAdmission: Record<string, unknown> | null = null;
+      const sentPayouts: Array<{ id: string }> = [];
+
+      const fakeFetch: typeof fetch = async (_url, init) => {
+        const parsed = JSON.parse(String(init?.body)) as {
+          operation: 'createTicket' | 'cancelTicket' | 'listTickets';
+          input: Record<string, unknown>;
+        };
+        if (parsed.operation === 'createTicket') {
+          if (!storedAdmission) {
+            storedAdmission = { input: parsed.input, createdAt: clock, payload: parsed.input.payload };
+          }
+          const body = workerRetired
+            ? { id: parsed.input.id, state: 'liquid', admission: storedAdmission }
+            : { id: parsed.input.id, state: 'waiting', admission: storedAdmission };
+          return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (parsed.operation === 'cancelTicket') {
+          const body = workerRetired
+            ? { id: parsed.input.id, state: 'liquid', admission: storedAdmission }
+            : { id: parsed.input.id, state: 'cancelled', admission: storedAdmission, reason: 'expired', cancelledAt: clock };
+          return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(
+          JSON.stringify({
+            tickets: storedAdmission
+              ? [
+                  { id: (storedAdmission.input as { id: string }).id, state: 'liquid', admission: storedAdmission },
+                  { id: 'other-ticket', state: 'cancelled', admission: null, reason: 'requested', cancelledAt: clock },
+                ]
+              : [],
+            nextCursor: null,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      };
+
+      const realPrimitives = createBankrollPrimitives({
+        payoutSigner: () => ({ address: TREASURY, sendTransaction: async () => 'sig' }) as never,
+        now: () => clock,
+        apiUrl: 'https://api.joinbankroll.com',
+        appKey,
+        fetch: fakeFetch,
+      });
+
+      let timerCounter = 0;
+      const recordedTimers: Array<{ id: string; meta: Record<string, unknown> }> = [];
+      const primitives: BankrollPrimitives = {
+        ...realPrimitives,
+        async reference({ meta }) {
+          return { reference: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d', expiresAt: new Date(clock + 600_000).toISOString(), meta };
+        },
+        async timer({ meta, dueAt }) {
+          timerCounter += 1;
+          const id = `timer-${timerCounter}`;
+          recordedTimers.push({ id, meta });
+          return { id, at: new Date(dueAt).toISOString() };
+        },
+        async charge(sig, expected) {
+          return {
+            signature: sig,
+            slot: 101,
+            payer: expected.payer,
+            payee: expected.payee,
+            mint: expected.mint,
+            amountCents: expected.amountCents,
+            memo: expected.memo ?? null,
+          };
+        },
+        async prepare({ id, reference }) {
+          sentPayouts.push({ id });
+          return { id, reference, transaction: 'dHg=', signature: null, lastValidBlockHeight: null, mode: 'hosted' };
+        },
+      };
+
+      const bridge: LiquidBridge = {
+        status: async () => ({ open: true, termsVersion: 'liquid-v1', offers: { default: { entryCents: 100, feeCents: 10, queueWindowMs: 86_400_000 } } }),
+        prepare: async (_origin, input) => ({
+          entryId: `1:${input.roundId}`,
+          seed: 'seed-real-http',
+          calibrationId: 'cal-01',
+          termsVersion: 'liquid-v1',
+          entryCents: 100,
+          feeCents: 10,
+        }),
+        admit: async () => ({ admitted: true }),
+        complete: async () => ({ completed: true }),
+        getObligation: async () => {
+          throw new Error('not_found');
+        },
+        reportSubmitted: async () => {},
+        receipt: async () => ({ version: 2 }),
+      };
+
+      const engine = createP2PEngine({
+        game: tapGame,
+        store,
+        origin: () => 'https://tap-duel.vercel.app',
+        offers: { default: { entryCents: 100, creatorFeeBps: 1_000 } },
+        treasury: {
+          terms: () => ({ payee: TREASURY, creatorWallet: CREATOR, mint: HSUSD_MINT }),
+          signer: () => ({ address: TREASURY, sendTransaction: async () => 'sig' }) as never,
+        },
+        primitives,
+        liquid: { bridge },
+        now: () => clock,
+      });
+
+      const entered = await engine.handle({ wallet: PLAYER }, { type: 'play', commandId: 'cmd-http-1', offerId: 'default' });
+      if (entered.kind !== 'round') throw new Error('expected round');
+      const roundPath = `p2p/tap-duel/rounds/${(await import('node:crypto')).createHash('sha256').update(PLAYER).digest('hex')}/${entered.round.id}.json`;
+      await engine.webhook.onConfirmed({
+        type: 'reference.confirmed',
+        reference: entered.payment!.reference,
+        signature: 'payin-http-1',
+        slot: 101,
+        meta: { engine: 'p2p/tap-duel', kind: 'payin', path: roundPath, token: entered.payment!.idempotencyKey, baseRevision: 0 },
+      });
+
+      // Worker retires the ticket into Liquid; real HTTP client must accept state="liquid" on listTickets, createTicket (resume), and cancelTicket (24h timer)!
+      workerRetired = true;
+      const client = realPrimitives.matchmaking('https://tap-duel.vercel.app');
+      const listed = await client.listTickets({ player: PLAYER });
+      expect(listed.tickets).toHaveLength(2);
+      expect((listed.tickets[0] as { state: string }).state).toBe('liquid');
+
+      const resumed = await engine.handle({ wallet: PLAYER }, { type: 'resume', roundId: entered.round.id });
+      if (resumed.kind !== 'round') throw new Error('expected round');
+      expect(resumed.round.liquid?.retired).toBe(true);
+
+      // Even if a 24h queue timer webhook fires directly against cancelTicket on a retired round, it succeeds cleanly with 0 native refunds.
+      clock += 24 * 60 * 60 * 1000 + 1000;
+      const queueTimer = recordedTimers.find((t) => t.meta.purpose === 'queue');
+      if (queueTimer) {
+        await engine.webhook.onFired!({
+          type: 'timer.fired',
+          id: queueTimer.id,
+          at: new Date(clock).toISOString(),
+          meta: queueTimer.meta as never,
+        });
+      }
+      const cancelled = await client.cancelTicket(entered.round.id);
+      expect((cancelled as { state: string }).state).toBe('liquid');
+      expect(sentPayouts).toHaveLength(0);
+    } finally {
+      if (prevMock === undefined) delete process.env.BANKROLL_MOCK;
+      else process.env.BANKROLL_MOCK = prevMock;
+    }
+  });
+
+  it('withholds reporting a 429-held backoff reference and reports the sent replacement reference after retry', async () => {
+    const store = memoryStore();
+    let clock = 1_750_000_000_000;
+    let refCounter = 0;
+    let sendCalls = 0;
+    const refs: Array<{ reference: string; meta: Record<string, unknown> }> = [];
+    const submittedReports: Array<{ id: string; ref: string; sig?: string }> = [];
+    const obId = '33333333-3333-4333-8333-333333333333';
+
+    const primitives: BankrollPrimitives = {
+      async reference({ meta }) {
+        refCounter += 1;
+        const ref = `Ref${String(refCounter).padStart(41, '1')}`;
+        refs.push({ reference: ref, meta: meta as Record<string, unknown> });
+        return { reference: ref, expiresAt: new Date(clock + 600_000).toISOString(), meta };
+      },
+      async timer({ dueAt }) {
+        return { id: `timer-${dueAt}`, at: new Date(dueAt).toISOString() };
+      },
+      matchmaking() {
+        return {
+          async createTicket(input) {
+            return { id: input.id, state: 'waiting', admission: { input, createdAt: clock, payload: input.payload } };
+          },
+          async cancelTicket(id) {
+            return { id, state: 'cancelled', admission: null, reason: 'requested', cancelledAt: clock };
+          },
+          async listTickets() {
+            return { tickets: [], nextCursor: null };
+          },
+        };
+      },
+      async charge(sig, expected) {
+        return {
+          signature: sig,
+          slot: 100,
+          payer: expected.payer,
+          payee: expected.payee,
+          mint: expected.mint,
+          amountCents: expected.amountCents,
+          memo: expected.memo ?? null,
+        };
+      },
+      async prepare({ id, reference }) {
+        return { id, reference, transaction: 'dHg=', signature: null, lastValidBlockHeight: null, mode: 'hosted' };
+      },
+      async send(attempt) {
+        sendCalls += 1;
+        if (sendCalls === 1) throw new PayoutRefused(new Error('429'));
+        return `sig-${attempt.reference}`;
+      },
+      async reconcile() {
+        return { status: 'unresolved' };
+      },
+      async verify() {},
+    };
+
+    const bridge: LiquidBridge = {
+      status: async () => ({ open: true, termsVersion: 'liquid-v1', offers: { default: { entryCents: 100, feeCents: 10, queueWindowMs: 86_400_000 } } }),
+      prepare: async (_origin, input) => ({
+        entryId: `1:${input.roundId}`,
+        seed: 'seed-retry',
+        calibrationId: 'cal-01',
+        termsVersion: 'liquid-v1',
+        entryCents: 100,
+        feeCents: 10,
+      }),
+      admit: async () => ({ admitted: true }),
+      complete: async () => ({ completed: true }),
+      getObligation: async () => ({
+        id: obId,
+        fromRoundId: roundId,
+        kind: 'prize',
+        treasury: TREASURY,
+        mint: HSUSD_MINT,
+        toWallet: WINNER,
+        playerCents: 90,
+        creatorWallet: CREATOR,
+        creatorCents: 10,
+        memo: `liquid:${obId}`,
+        state: 'dispatched',
+      }),
+      reportSubmitted: async (_origin, id, input) => {
+        submittedReports.push({ id, ref: input.reference, sig: input.signature });
+      },
+      receipt: async () => ({ version: 2 }),
+    };
+
+    const engine = createP2PEngine({
+      game: tapGame,
+      store,
+      origin: () => 'https://tap-duel.vercel.app',
+      offers: { default: { entryCents: 100, creatorFeeBps: 1_000 } },
+      treasury: {
+        terms: () => ({ payee: TREASURY, creatorWallet: CREATOR, mint: HSUSD_MINT }),
+        signer: () => ({ address: TREASURY, sendTransaction: async () => 'sig' }) as never,
+      },
+      primitives,
+      liquid: { bridge },
+      now: () => clock,
+    });
+
+    const entered = await engine.handle({ wallet: PLAYER }, { type: 'play', commandId: 'cmd-r1', offerId: 'default' });
+    if (entered.kind !== 'round') throw new Error('expected round');
+    const roundId = entered.round.id;
+    const roundPath = `p2p/tap-duel/rounds/${(await import('node:crypto')).createHash('sha256').update(PLAYER).digest('hex')}/${roundId}.json`;
+    await engine.webhook.onConfirmed({
+      type: 'reference.confirmed',
+      reference: entered.payment!.reference,
+      signature: 'payin-r1',
+      slot: 100,
+      meta: { engine: 'p2p/tap-duel', kind: 'payin', path: roundPath, token: entered.payment!.idempotencyKey, baseRevision: 0 },
+    });
+
+    // First payout send hits HTTP 429 -> installs a held backoff reference and does NOT report it as submitted!
+    await engine.webhook.onPayoutRequested!({ type: 'matchmaking.payout_requested', obligationId: obId, revision: 1 });
+    expect(submittedReports).toHaveLength(0);
+
+    // Held backoff reference expires -> retry mints and sends the replacement reference, reporting it cleanly!
+    const heldRef = refs[refs.length - 1]!;
+    clock += 60_000;
+    await engine.webhook.onExpired({
+      type: 'reference.expired',
+      reference: heldRef.reference,
+      expiredAt: new Date(clock).toISOString(),
+      meta: heldRef.meta as never,
+    });
+    expect(submittedReports).toHaveLength(1);
+    const sentRef = refs[refs.length - 1]!.reference;
+    expect(submittedReports[0]).toEqual({ id: obId, ref: sentRef, sig: `sig-${sentRef}` });
   });
 
   it('auto-calibrates a Starter game with scripts/liquid-calibrate.mjs into a valid 16-seed pool', () => {

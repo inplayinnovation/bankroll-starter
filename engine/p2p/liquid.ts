@@ -24,8 +24,8 @@ function decodeBase58(input: string): Buffer {
 
 let cachedKey: { raw: string; key: KeyObject } | null = null;
 
-function loadAppSigningKey(): KeyObject | null {
-  const raw = process.env.BANKROLL_APP_KEY ?? process.env.BANKROLL_PUSH_KEY;
+export function loadAppSigningKey(explicit?: string): KeyObject | null {
+  const raw = explicit ?? process.env.BANKROLL_APP_KEY ?? process.env.BANKROLL_PUSH_KEY;
   if (!raw) return null;
   if (cachedKey?.raw === raw) return cachedKey.key;
   const decoded = decodeBase58(raw);
@@ -46,7 +46,7 @@ function loadAppSigningKey(): KeyObject | null {
   return key;
 }
 
-function signAppJwt(origin: string, key: KeyObject): string {
+export function signAppJwt(origin: string, key: KeyObject): string {
   const now = Math.floor(Date.now() / 1000);
   const header = Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: 'bankroll-app-auth+jwt' })).toString(
     'base64url',

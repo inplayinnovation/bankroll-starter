@@ -502,6 +502,15 @@ describe('SDK and treasury boundaries', () => {
   });
 
   it('binds the matchmaking client to the app origin', () => {
+    expect(() => adapter().api.matchmaking('http://insecure.example')).toThrow(
+      /canonical public HTTPS origin/,
+    );
+    expect(adapter().api.matchmaking(origin)).toMatchObject({
+      createTicket: expect.any(Function),
+      cancelTicket: expect.any(Function),
+      listTickets: expect.any(Function),
+    });
+    vi.stubEnv('BANKROLL_MOCK', '1');
     adapter().api.matchmaking(origin);
     expect(createMatchmaking).toHaveBeenCalledWith({ origin });
   });
