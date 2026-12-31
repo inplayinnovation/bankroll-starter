@@ -1041,17 +1041,18 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
     identifier(actor.wallet);
     const key = commandKey(input.commandId);
     const offerId = input.offerId ?? 'default';
-    const wantLiquid = input.liquid === true;
+    const wantLiquid = input.liquid !== false && Boolean(liquidBridge);
     identifier(offerId);
-    const fingerprint = canonical({ type: 'enter', offerId, ...(wantLiquid ? { liquid: true } : {}) });
+    const fingerprint = canonical({
+      type: 'enter',
+      offerId,
+      ...(typeof input.liquid === 'boolean' ? { liquid: input.liquid } : {}),
+    });
     const intentPath = `${namespace}/commands/${hash(actor.wallet)}/${key}.json`;
     type Intent = { revision: number; fingerprint: string; round: Entry };
     let intent = (await store.read<Intent>(intentPath))?.value;
     if (!intent) {
       if (!Object.hasOwn(offers, offerId)) throw new EngineError('unknown_offer');
-      if (wantLiquid && !liquidBridge) {
-        throw new EngineError('liquid_unavailable', 'Liquid Matchmaking is not enabled on this game.');
-      }
       const at = now();
       const id = `${String(1_000_000_000_000_000 - at).padStart(16, '0')}-${randomUUID().replaceAll('-', '')}`;
       const origin = await options.origin();
@@ -1072,47 +1073,49 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
       let liquidState: Entry['liquid'] = null;
       const path = roundPath(actor.wallet, id);
       if (wantLiquid && liquidBridge) {
-        const token = randomUUID();
-        const reference = await primitives.reference({
-          origin,
-          meta: { engine: namespace, kind: 'payin', path, token, baseRevision: 0 },
-        });
-        if (Date.parse(reference.expiresAt) <= now())
-          throw new Error('Entry reference expired during preparation');
-        let prepared;
-        try {
-          prepared = await liquidBridge.prepare(origin, {
-            roundId: id,
-            offerId,
-            player: actor.wallet,
-            reference: reference.reference,
-            expiresAt: at + terms.queueWindowMs,
+        const status = await liquidBridge.status(origin);
+        if (status.open && Object.hasOwn(status.offers, offerId)) {
+          const token = randomUUID();
+          const reference = await primitives.reference({
+            origin,
+            meta: { engine: namespace, kind: 'payin', path, token, baseRevision: 0 },
           });
-        } catch {
-          throw new EngineError('liquid_unavailable', 'Liquid Matchmaking is temporarily unavailable.');
+          if (Date.parse(reference.expiresAt) <= now())
+            throw new Error('Entry reference expired during preparation');
+          payment = {
+            amountCents: terms.entryCents,
+            ...reference,
+            memo: `p2p:entry:${id}`,
+            idempotencyKey: token,
+            signature: null,
+          };
+          try {
+            const prepared = await liquidBridge.prepare(origin, {
+              roundId: id,
+              offerId,
+              player: actor.wallet,
+              reference: reference.reference,
+              expiresAt: at + terms.queueWindowMs,
+            });
+            seed = prepared.seed;
+            liquidState = {
+              enrolled: true,
+              seed: prepared.seed,
+              calibrationId: prepared.calibrationId,
+              termsVersion: prepared.termsVersion,
+              admitted: false,
+              completed: false,
+              retired: false,
+            };
+            await store.create<LiquidRoundIndex>(liquidRoundPath(id), {
+              revision: 0,
+              wallet: actor.wallet,
+              roundPath: path,
+            });
+          } catch {
+            // Fall back cleanly to native same-game matchmaking using the same payment reference.
+          }
         }
-        seed = prepared.seed;
-        payment = {
-          amountCents: terms.entryCents,
-          ...reference,
-          memo: `p2p:entry:${id}`,
-          idempotencyKey: token,
-          signature: null,
-        };
-        liquidState = {
-          enrolled: true,
-          seed: prepared.seed,
-          calibrationId: prepared.calibrationId,
-          termsVersion: prepared.termsVersion,
-          admitted: false,
-          completed: false,
-          retired: false,
-        };
-        await store.create<LiquidRoundIndex>(liquidRoundPath(id), {
-          revision: 0,
-          wallet: actor.wallet,
-          roundPath: path,
-        });
       }
       const challenge = copy(game.parseChallenge(game.challenge(seed)));
       const round: Entry = {

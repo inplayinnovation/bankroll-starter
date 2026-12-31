@@ -177,13 +177,22 @@ describe('Starter built-in Liquid Matchmaking', () => {
       now: () => clock,
     });
 
-    // 1. Play with liquid: true prepares BEFORE payment and pins rotated seed.
-    const entered = await engine.handle({ wallet: PLAYER }, { type: 'play', commandId: 'cmd-1', offerId: 'default', liquid: true });
+    // 1. Play with no explicit liquid flag enrolls by default before payment and pins rotated seed.
+    const entered = await engine.handle({ wallet: PLAYER }, { type: 'play', commandId: 'cmd-1', offerId: 'default' });
     expect(entered.kind).toBe('round');
     if (entered.kind !== 'round') throw new Error('expected round');
     expect(entered.payment).not.toBeNull();
     expect(entered.round.liquid).toEqual({ enrolled: true, retired: false, termsVersion: 'liquid-v1' });
     expect(prepareSpy).toHaveBeenCalledTimes(1);
+
+    // If prepare rejects (e.g. creator opted out or intake closed), play falls back cleanly to native.
+    prepareSpy.mockRejectedValueOnce(new Error('liquid_unavailable'));
+    const fallbackRound = await engine.handle({ wallet: WINNER }, { type: 'play', commandId: 'cmd-fallback', offerId: 'default' });
+    expect(fallbackRound.kind).toBe('round');
+    if (fallbackRound.kind === 'round') {
+      expect(fallbackRound.payment).not.toBeNull();
+      expect(fallbackRound.round.liquid).toBeNull();
+    }
 
     // 2. Payment confirms -> Liquid admit runs automatically.
     const roundPath = `p2p/tap-duel/rounds/${(await import('node:crypto')).createHash('sha256').update(PLAYER).digest('hex')}/${entered.round.id}.json`;

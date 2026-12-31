@@ -1,10 +1,9 @@
 'use client';
 
 import { bankroll } from '@joinbankroll/sdk';
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 
 import type { P2PClient } from './client';
-import type { LiquidOfferStatus } from './liquid';
 
 const money = (cents: number) =>
   (cents < 0 ? '−' : '') + '$' + (Math.abs(cents) / 100).toFixed(2);
@@ -21,136 +20,39 @@ function hostShowResult(roundId: string): Promise<boolean> {
   return Promise.resolve(false);
 }
 
-export function isLiquidRound(round: { liquid?: { enrolled?: boolean } | null } | null | undefined): boolean {
-  return round?.liquid?.enrolled === true;
+export function isLiquidRound(
+  round:
+    | {
+        status?: string;
+        opponent?: string;
+        liquid?: { enrolled?: boolean; retired?: boolean } | null;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (round?.liquid?.enrolled !== true) return false;
+  if (
+    !round.liquid.retired &&
+    (round.opponent === 'matched' || round.status === 'settled' || round.status === 'cancelled')
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /**
- * Drop-in opt-in toggle and terms sheet for any Starter P2P offer.
- * Queries the game's server for active Liquid offers so nothing is hardcoded.
+ * Liquid Matchmaking is on by default and invisible on the Play screen.
+ * Kept for caller compatibility; renders no toggle or modal.
  */
-export function useLiquidMatchmaking<V, R>(client: P2PClient<V, R>, offerId = 'default') {
-  const [offer, setOffer] = useState<LiquidOfferStatus | null>(null);
-  const [selected, setSelected] = useState(false);
-  const dialogRef = useRef<HTMLDialogElement>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    void client
-      .liquidStatus()
-      .then((status) => {
-        if (!cancelled && status.open && status.offers[offerId]) {
-          setOffer(status.offers[offerId]!);
-        }
-      })
-      .catch(() => {
-        /* Same-game play stays available. */
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [client, offerId]);
-
-  const ready = offer !== null;
-  const active = ready && selected;
-  const maxPrize = offer ? (offer.entryCents - offer.feeCents) * 2 : 0;
-  const hours = offer ? Math.max(1, Math.round(offer.queueWindowMs / 3_600_000)) : 24;
-
-  const buttonStyle = {
-    minHeight: 44,
-    borderRadius: 24,
-    fontWeight: 700,
-    fontSize: 15,
-    width: '100%',
-  } as const;
-
-  const control = ready ? (
-    <>
-      <button
-        type="button"
-        aria-label="Liquid Matchmaking"
-        aria-pressed={active}
-        aria-haspopup="dialog"
-        onClick={() => dialogRef.current?.showModal()}
-        style={{
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: 10,
-          minHeight: 44,
-          padding: '6px 14px',
-          borderRadius: 24,
-          background: '#0b1115',
-          color: active ? '#46ec99' : '#f5fff9',
-          border: active ? '1px solid #46ec99' : '1px solid #354139',
-          fontSize: 13,
-          fontWeight: 700,
-        }}
-      >
-        <span style={{ letterSpacing: '0.08em', fontWeight: 900 }}>LIQUID</span>
-        <span>{active ? 'On for this entry' : 'Try Liquid'}</span>
-      </button>
-      <dialog
-        ref={dialogRef}
-        aria-label="Liquid Matchmaking terms"
-        style={{
-          width: 'min(92vw, 360px)',
-          margin: 'auto',
-          border: '1px solid #354139',
-          padding: 22,
-          color: '#f5fff9',
-          background: '#09110f',
-          fontSize: 15,
-          lineHeight: 1.4,
-          borderRadius: 24,
-          textAlign: 'left',
-        }}
-      >
-        <div style={{ fontSize: 18, fontWeight: 900, letterSpacing: '0.06em' }}>
-          LIQUID <span style={{ color: '#46ec99' }}>MATCHMAKING</span>
-        </div>
-        <p style={{ color: '#46ec99', fontWeight: 700, marginTop: 10 }}>
-          {money(offer.entryCents)} entry · Up to {money(maxPrize)}
-        </p>
-        <p style={{ marginTop: 12 }}>
-          Same-game matches work as usual. Your score can also compete against players in other games.
-        </p>
-        <p style={{ marginTop: 12 }}>
-          Your entry can split into separate matchups. The higher percentile on each player’s challenge wins.
-        </p>
-        <p style={{ marginTop: 12 }}>
-          Includes a {money(offer.feeCents)} fee. Tied portions and amounts unmatched after {hours} hours refund automatically with their share of the fee.
-        </p>
-        <button
-          type="button"
-          style={{ ...buttonStyle, background: '#46ec99', color: '#071811', marginTop: 18 }}
-          onClick={() => {
-            setSelected(true);
-            dialogRef.current?.close();
-          }}
-        >
-          Use Liquid for this entry
-        </button>
-        <button
-          type="button"
-          style={{ ...buttonStyle, background: 'transparent', color: '#edf5f2', marginTop: 6 }}
-          onClick={() => {
-            setSelected(false);
-            dialogRef.current?.close();
-          }}
-        >
-          Same game only
-        </button>
-      </dialog>
-    </>
-  ) : null;
-
+export function useLiquidMatchmaking<V, R>(client?: P2PClient<V, R>, offerId = 'default') {
+  void client;
+  void offerId;
   return {
-    ready,
-    active,
-    control,
+    ready: true,
+    active: true,
+    control: null as null,
     takeChoice(): { liquid?: boolean } {
-      setSelected(false);
-      return active ? { liquid: true } : {};
+      return {};
     },
   };
 }
@@ -178,7 +80,7 @@ interface InlineReceipt {
 }
 
 /**
- * Opens the native Bankroll Liquid result sheet (`bankroll.showResult`), with
+ * Opens the native Bankroll result sheet (`bankroll.showResult`), with
  * an automatic inline fallback for older app versions.
  */
 export function LiquidResultButton<V, R>({
@@ -220,16 +122,17 @@ export function LiquidResultButton<V, R>({
         disabled={opening}
         onClick={() => void open()}
         style={{
-          background: '#46ec99',
-          color: '#071811',
-          borderRadius: 26,
-          minHeight: 46,
-          padding: '10px 22px',
+          background: 'rgba(255, 255, 255, 0.1)',
+          color: '#f5fff9',
+          border: '1px solid rgba(255, 255, 255, 0.18)',
+          borderRadius: 24,
+          minHeight: 44,
+          padding: '10px 20px',
           fontSize: 15,
-          fontWeight: 800,
+          fontWeight: 700,
         }}
       >
-        {opening ? 'Opening…' : 'View Liquid result'}
+        {opening ? 'Opening…' : 'View match result'}
       </button>
       {error && (
         <p role="status" style={{ fontSize: 13, marginTop: 6 }}>
@@ -238,7 +141,7 @@ export function LiquidResultButton<V, R>({
       )}
       <dialog
         ref={modalRef}
-        aria-label="Liquid Matchmaking result"
+        aria-label="Match result"
         style={{
           width: 'min(94vw, 380px)',
           margin: 'auto',
@@ -253,7 +156,7 @@ export function LiquidResultButton<V, R>({
         {fallback && (
           <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <strong style={{ color: '#46ec99', letterSpacing: '0.06em' }}>LIQUID RESULT</strong>
+              <strong style={{ color: '#46ec99', letterSpacing: '0.06em' }}>MATCH RESULT</strong>
               <button
                 type="button"
                 onClick={() => modalRef.current?.close()}

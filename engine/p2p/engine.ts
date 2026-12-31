@@ -33,7 +33,7 @@ function request(value: unknown): EngineRequest {
         type: 'play',
         commandId: text('commandId'),
         ...(Object.hasOwn(input, 'offerId') ? { offerId: text('offerId') } : {}),
-        ...(input.liquid === true ? { liquid: true } : {}),
+        ...(typeof input.liquid === 'boolean' ? { liquid: input.liquid } : {}),
       };
     case 'liquidStatus':
       keys(['type']);

@@ -205,25 +205,17 @@ acknowledgement.
 
 Supply `humanSim` on `defineGame(...)` (with `inputRegime`, `pointerToAction`
 or `simulateAction`, and `scoreResult` whose numeric order agrees with
-`compare`, including ties). The engine and webhook handle Liquid registration,
-rotated calibrated seeds, score publishing, payouts, and 24-hour refunds
-automatically.
+`compare`, including ties). Liquid Matchmaking is on by default with no toggle
+or extra copy on the Play screen: the engine and webhook handle Liquid
+registration, rotated calibrated seeds, score publishing, payouts, and 24-hour
+refunds automatically, falling back to same-game matching whenever Liquid is
+closed.
 
-In your UI, wire the built-in Liquid controls from `engine/p2p/liquid-ui`:
+On finished rounds, wire `LiquidResultButton` from `engine/p2p/liquid-ui`:
 
 ```tsx
-import {
-  isLiquidRound,
-  LiquidResultButton,
-  useLiquidMatchmaking,
-} from '../../engine/p2p/liquid-ui';
+import { isLiquidRound, LiquidResultButton } from '../../engine/p2p/liquid-ui';
 
-const liquid = useLiquidMatchmaking(game, 'default');
-// Beside your entry button:
-{liquid.control}
-// In your play click handler:
-await game.play({ offerId: 'default', ...liquid.takeChoice() });
-// On finished/waiting rounds:
 {isLiquidRound(round) && <LiquidResultButton client={game} roundId={round.id} />}
 ```
 
