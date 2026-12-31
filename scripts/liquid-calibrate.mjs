@@ -221,7 +221,11 @@ async function compileWithTypescript(entryFile, tmpDir, ts) {
 }
 
 async function loadGameDefinition(file, esbuild, ts) {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bankroll-liquid-cal-'));
+  const cacheBase = fs.existsSync(path.join(APP_DIR, 'node_modules'))
+    ? path.join(APP_DIR, 'node_modules', '.cache')
+    : os.tmpdir();
+  fs.mkdirSync(cacheBase, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(cacheBase, 'bankroll-liquid-cal-'));
   try {
     let outFile;
     if (esbuild) {
