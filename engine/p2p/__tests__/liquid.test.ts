@@ -583,6 +583,162 @@ describe('Starter built-in Liquid Matchmaking', () => {
     expect(submittedReports[0]).toEqual({ id: obId, ref: sentRef, sig: `sig-${sentRef}` });
   });
 
+  it('never blocks gameplay, matchmaking ticket creation, or 24h refunds when liquidBridge.admit fails (5xx retries and self-heals; 4xx degrades to same-game P2P)', async () => {
+    const store = memoryStore();
+    let clock = 1_750_000_000_000;
+    let admitMode: '503' | '404' | 'ok' = '503';
+    const admittedRounds: string[] = [];
+    const completedRounds: Array<{ roundId: string; score: number }> = [];
+    const sentRefunds: string[] = [];
+    let refCounter = 0;
+
+    const primitives: BankrollPrimitives = {
+      async reference({ meta }) {
+        refCounter += 1;
+        return {
+          reference: `RefAdmit${String(refCounter).padStart(36, '1')}`,
+          expiresAt: new Date(clock + 600_000).toISOString(),
+          meta,
+        };
+      },
+      async timer({ dueAt }) {
+        return { id: `timer-${refCounter}`, at: new Date(dueAt).toISOString() };
+      },
+      async charge(sig, expected) {
+        return {
+          signature: sig,
+          slot: 777,
+          payer: expected.payer,
+          payee: expected.payee,
+          mint: expected.mint,
+          amountCents: expected.amountCents,
+          memo: expected.memo ?? null,
+        };
+      },
+      async prepare({ id, reference, memo }) {
+        sentRefunds.push(memo ?? id);
+        return { id, reference, transaction: 'dHg=', signature: 'refund-sig', lastValidBlockHeight: null, mode: 'hosted' };
+      },
+      async send() {
+        return 'refund-sig';
+      },
+      async reconcile() {
+        return { status: 'unresolved' };
+      },
+      async verify() {},
+      matchmaking() {
+        return {
+          async createTicket(input) {
+            return { id: input.id, state: 'waiting', admission: { input, createdAt: clock, payload: input.payload } };
+          },
+          async cancelTicket(id) {
+            return { id, state: 'cancelled', admission: null, reason: 'expired', cancelledAt: clock };
+          },
+          async listTickets() {
+            return { tickets: [], nextCursor: null };
+          },
+        };
+      },
+    };
+
+    const bridge: LiquidBridge = {
+      status: async () => ({ open: true, termsVersion: 'liquid-v1', offers: { default: { entryCents: 100, feeCents: 10, queueWindowMs: 86_400_000 } } }),
+      prepare: async (_origin, input) => ({
+        entryId: `1:${input.roundId}`,
+        seed: 'seed-fallback',
+        calibrationId: 'cal-01',
+        termsVersion: 'liquid-v1',
+        entryCents: 100,
+        feeCents: 10,
+      }),
+      admit: async (_origin, input) => {
+        if (admitMode === '503') {
+          const err = new Error('unavailable') as Error & { status?: number };
+          err.status = 503;
+          throw err;
+        }
+        if (admitMode === '404') {
+          const err = new Error('not_found') as Error & { status?: number };
+          err.status = 404;
+          throw err;
+        }
+        admittedRounds.push(input.roundId);
+        return { admitted: true };
+      },
+      complete: async (_origin, input) => {
+        completedRounds.push({ roundId: input.roundId, score: input.score });
+        return { completed: true };
+      },
+      getObligation: async () => {
+        throw new Error('not_found');
+      },
+      reportSubmitted: async () => {},
+      receipt: async () => ({ version: 2 }),
+    };
+
+    const engine = createP2PEngine({
+      game: tapGame,
+      store,
+      origin: () => 'https://tap-duel.vercel.app',
+      offers: { default: { entryCents: 100, creatorFeeBps: 1_000 } },
+      treasury: {
+        terms: () => ({ payee: TREASURY, creatorWallet: CREATOR, mint: HSUSD_MINT }),
+        signer: () => ({ address: TREASURY, sendTransaction: async () => 'refund-sig' }) as never,
+      },
+      primitives,
+      liquid: { bridge },
+      now: () => clock,
+    });
+
+    const playerHash = (await import('node:crypto')).createHash('sha256').update(PLAYER).digest('hex');
+
+    // Case 1: 503 during reference.confirmed -> round still reaches "ready", player plays & finishes, and once API recovers (admitMode = "ok"), resume self-heals admit + complete!
+    const entered1 = await engine.handle({ wallet: PLAYER }, { type: 'play', commandId: 'cmd-fb-1', offerId: 'default' });
+    if (entered1.kind !== 'round') throw new Error('expected round');
+    await engine.webhook.onConfirmed({
+      type: 'reference.confirmed',
+      reference: entered1.payment!.reference,
+      signature: 'sig-fb-1',
+      slot: 777,
+      meta: { engine: 'p2p/tap-duel', kind: 'payin', path: `p2p/tap-duel/rounds/${playerHash}/${entered1.round.id}.json`, token: entered1.payment!.idempotencyKey, baseRevision: 0 },
+    });
+
+    const afterPay1 = await engine.handle({ wallet: PLAYER }, { type: 'resume', roundId: entered1.round.id });
+    if (afterPay1.kind !== 'round') throw new Error('expected round');
+    expect(afterPay1.round.status).toBe('playing');
+
+    const acted1 = await engine.handle({ wallet: PLAYER }, { type: 'act', roundId: entered1.round.id, commandId: 'act-fb-1', sequence: afterPay1.sequence, action: { tap: 9 } });
+    if (acted1.kind !== 'round') throw new Error('expected round');
+    expect(acted1.round.status).toBe('finished');
+    expect(completedRounds).toHaveLength(0);
+
+    // API recovers; resuming or viewing Liquid receipt self-heals both admit and complete!
+    admitMode = 'ok';
+    await engine.handle({ wallet: PLAYER }, { type: 'resume', roundId: entered1.round.id });
+    expect(admittedRounds).toContain(entered1.round.id);
+    expect(completedRounds).toEqual([{ roundId: entered1.round.id, score: 9 }]);
+
+    // Case 2: 404 permanent rejection -> degrades liquid.enrolled to false, still starts cleanly, and refunds cleanly at 24h even if admit remains broken!
+    admitMode = '404';
+    const entered2 = await engine.handle({ wallet: PLAYER }, { type: 'play', commandId: 'cmd-fb-2', offerId: 'default' });
+    if (entered2.kind !== 'round') throw new Error('expected round');
+    await engine.webhook.onConfirmed({
+      type: 'reference.confirmed',
+      reference: entered2.payment!.reference,
+      signature: 'sig-fb-2',
+      slot: 778,
+      meta: { engine: 'p2p/tap-duel', kind: 'payin', path: `p2p/tap-duel/rounds/${playerHash}/${entered2.round.id}.json`, token: entered2.payment!.idempotencyKey, baseRevision: 0 },
+    });
+
+    admitMode = '503';
+    clock += 24 * 60 * 60 * 1000 + 1000;
+    const expired2 = await engine.handle({ wallet: PLAYER }, { type: 'resume', roundId: entered2.round.id });
+    if (expired2.kind !== 'round') throw new Error('expected round');
+    expect(expired2.round.liquid?.enrolled).toBe(false);
+    expect(expired2.round.status).toBe('cancelled');
+    expect(sentRefunds).toContain(`p2p:refund:${entered2.round.id}`);
+  });
+
   it('auto-calibrates a Starter game with scripts/liquid-calibrate.mjs into a valid 16-seed pool', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'starter-cal-test-'));
     try {

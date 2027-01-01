@@ -626,51 +626,95 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
       }));
   }
 
-  async function publishLiquidPlay(path: string): Promise<void> {
-    if (!liquidBridge) return;
+  async function tryAdmitLiquid(path: string): Promise<Entry> {
     const entry = await required<Entry>(path);
     if (
+      !liquidBridge ||
       !entry.liquid?.enrolled ||
-      !entry.liquid.admitted ||
-      entry.liquid.completed ||
-      entry.cancelled ||
-      !entry.finish ||
-      entry.finish.result === null
-    )
-      return;
-    const rules = definition(entry);
-    if (!rules.humanSim) return;
-    const score = rules.humanSim.scoreResult(copy(entry.finish.result));
-    if (!Number.isFinite(score)) return;
-    await liquidBridge.complete(entry.origin, {
-      roundId: entry.id,
-      score,
-      startedAt: entry.play?.startedAt ?? entry.createdAt,
-      finishedAt: now(),
-    });
-    await store.change<Entry>(path, (current) =>
-      current.liquid && !current.liquid.completed
-        ? { ...current, liquid: { ...current.liquid, completed: true } }
-        : current,
-    );
-  }
-
-  async function resume(path: string, at: number): Promise<Entry> {
-    let entry = await required<Entry>(path);
-    if (!entry.receipt) return entry;
-    if (entry.liquid?.enrolled && !entry.liquid.admitted && !entry.paymentRejected && entry.payment && entry.queueExpiresAt) {
-      await liquidBridge?.admit(entry.origin, {
+      entry.liquid.admitted ||
+      !entry.receipt ||
+      entry.paymentRejected ||
+      !entry.payment ||
+      !entry.queueExpiresAt
+    ) {
+      return entry;
+    }
+    try {
+      await liquidBridge.admit(entry.origin, {
         roundId: entry.id,
         reference: entry.payment.reference,
         signature: entry.receipt.signature,
         slot: entry.receipt.slot,
         expiresAt: entry.queueExpiresAt,
       });
-      entry = await store.change<Entry>(path, (current) =>
+      return await store.change<Entry>(path, (current) =>
         current.liquid && !current.liquid.admitted
           ? { ...current, liquid: { ...current.liquid, admitted: true } }
           : current,
       );
+    } catch (error) {
+      const status = (error as { status?: number })?.status;
+      if (typeof status === 'number' && status >= 400 && status < 500) {
+        return await store.change<Entry>(path, (current) =>
+          current.liquid?.enrolled
+            ? { ...current, liquid: { ...current.liquid, enrolled: false } }
+            : current,
+        );
+      }
+      console.error(`[p2p] liquid admit failed for round ${entry.id}`, error);
+      return entry;
+    }
+  }
+
+  async function publishLiquidPlay(path: string): Promise<void> {
+    if (!liquidBridge) return;
+    let entry = await required<Entry>(path);
+    if (
+      !entry.liquid?.enrolled ||
+      entry.liquid.completed ||
+      entry.cancelled ||
+      entry.paymentRejected ||
+      !entry.receipt ||
+      !entry.finish ||
+      entry.finish.result === null
+    )
+      return;
+    if (!entry.liquid.admitted) {
+      entry = await tryAdmitLiquid(path);
+      if (!entry.liquid?.enrolled || !entry.liquid.admitted || !entry.finish || entry.finish.result === null)
+        return;
+    }
+    const rules = definition(entry);
+    if (!rules.humanSim) return;
+    const score = rules.humanSim.scoreResult(copy(entry.finish.result));
+    if (!Number.isFinite(score)) return;
+    try {
+      await liquidBridge.complete(entry.origin, {
+        roundId: entry.id,
+        score,
+        startedAt: entry.play?.startedAt ?? entry.createdAt,
+        finishedAt: now(),
+      });
+      await store.change<Entry>(path, (current) =>
+        current.liquid && !current.liquid.completed
+          ? { ...current, liquid: { ...current.liquid, completed: true } }
+          : current,
+      );
+    } catch (error) {
+      console.error(`[p2p] liquid complete failed for round ${entry.id}`, error);
+    }
+  }
+
+  async function resume(path: string, at: number): Promise<Entry> {
+    let entry = await required<Entry>(path);
+    if (!entry.receipt) return entry;
+    const shouldCancel =
+      entry.cancelRequested ||
+      entry.cancelled ||
+      entry.paymentRejected ||
+      (entry.queueExpiresAt !== null && at >= entry.queueExpiresAt);
+    if (!shouldCancel && !matched(entry)) {
+      entry = await tryAdmitLiquid(path);
     }
     if (entry.liquid?.retired) {
       entry = await advance(path, at);
@@ -683,11 +727,6 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
       await processMatch(knownMatch, entry, at);
       return required<Entry>(path);
     }
-    const shouldCancel =
-      entry.cancelRequested ||
-      entry.cancelled ||
-      entry.paymentRejected ||
-      (entry.queueExpiresAt !== null && at >= entry.queueExpiresAt);
     const matchmaking = primitives.matchmaking(entry.origin);
     if (shouldCancel) {
       entry = await adopt(path, await matchmaking.cancelTicket(entry.id));
@@ -1487,8 +1526,10 @@ export function createLifecycle<C, S, A, R, V>(options: EngineOptions<C, S, A, R
   async function liquidResult(actor: Actor, roundId: string): Promise<unknown | null> {
     if (!liquidBridge) return null;
     identifier(actor.wallet);
-    const entry = await required<Entry>(roundPath(actor.wallet, roundId));
+    const path = roundPath(actor.wallet, roundId);
+    const entry = await required<Entry>(path);
     if (!entry.liquid?.enrolled) return null;
+    if (entry.finish && !entry.liquid.completed) await publishLiquidPlay(path);
     return liquidBridge.receipt(entry.origin, { roundId: entry.id, player: actor.wallet });
   }
 
